@@ -195,6 +195,17 @@ class Window(Q.QMainWindow):
         self.obj = Q.QLineEdit()
         self.obj.setPlaceholderText("한 부품이면 비움")
         layout.addRow("OBJECT_ID", self.obj)
+        self.precise = Q.QCheckBox("전체 정밀 해석  ·  CUDA / 압출선 3D")
+        self.precise.setToolTip(
+            "출력물의 모든 층을 유지합니다. CUDA 12와 requirements-gpu.txt가 필요합니다."
+        )
+        layout.addRow(self.precise)
+        self.fine_hint = Q.QLabel(
+            "고정 범위 안의 모든 절점을 고정합니다. 비우면 베드면을 고정합니다. 하중은 Z± 노출면을 선택하세요. 힘의 방향은 자유입니다."
+        )
+        self.fine_hint.setWordWrap(True)
+        self.fine_hint.hide()
+        layout.addRow(self.fine_hint)
         self.bounds = Q.QLineEdit()
         self.bounds.setPlaceholderText("전체 또는 6개 수치")
         layout.addRow("해석 영역", self.bounds)
@@ -250,6 +261,7 @@ class Window(Q.QMainWindow):
         )
         warning.setWordWrap(True)
         layout.addRow(warning)
+        self.precise.toggled.connect(self.large_mode)
         self.run = Q.QPushButton("해석 실행")
         self.run.setObjectName("run")
         self.run.clicked.connect(self.solve)
@@ -402,6 +414,13 @@ class Window(Q.QMainWindow):
         try:
             if path.is_dir():
                 path = next(iter(sorted(path.glob("*/result.json"))), path / "result.json")
+            if (path.parent / "surface_fields.npy").exists():
+                from fineviewer import Window as RoadWindow
+
+                self.roads = RoadWindow(path)
+                self.roads.show()
+                self.status.setText("정밀 해석 결과를 별도 3D 창에서 열었습니다.")
+                return
             files = sorted(path.parent.parent.glob("*/result.json"))
             self.catalog.clear()
             for f in files:
@@ -456,6 +475,79 @@ class Window(Q.QMainWindow):
         except Exception as exc:
             Q.QMessageBox.warning(self, "결과 읽기", str(exc))
 
+    def large_mode(self, enabled):
+        self.fine_hint.setVisible(enabled)
+        for field in (
+            self.fix,
+            self.bounds,
+            self.rootbox,
+            self.travel,
+            self.probe,
+            self.probe_side,
+            self.props["neck"],
+        ):
+            field.setEnabled(not enabled)
+        if enabled:
+            self.old_pitch = (self.props["pitch"].text(), self.props["sub"].text())
+            self.props["pitch"].setText("0.32")
+            self.props["sub"].setText("8")
+        else:
+            self.props["pitch"].setText(self.old_pitch[0])
+            self.props["sub"].setText(self.old_pitch[1])
+
+    def full_arguments(self):
+        side = self.load.currentText()
+        if side not in ("Z-", "Z+"):
+            raise ValueError(
+                "정밀 해석의 하중면은 Z- 또는 Z+를 선택하세요. 힘은 XYZ 방향으로 줄 수 있습니다."
+            )
+
+        def numbers(field, n):
+            result = list(map(float, field.text().split()))
+            if len(result) != n or not np.isfinite(result).all():
+                raise ValueError(f"수치 {n}개를 입력하세요.")
+            return result
+
+        fixture = (
+            numbers(self.fixture, 6)
+            if self.fixture.text().strip()
+            else [-1e6, -1e6, 0, 1e6, 1e6, 0]
+        )
+        forces = [numbers(self.force, 3)]
+        patch = numbers(self.patch, 6) if self.patch.text().strip() else None
+        loads = [dict(side=side, box=patch)]
+        if self.opposite.text().strip():
+            if not patch:
+                raise ValueError("비틀림은 하중 범위와 반대 하중 범위를 모두 입력하세요.")
+            loads.append(dict(side=side, box=numbers(self.opposite, 6)))
+            forces.append([-v for v in forces[0]])
+        props = {
+            k: float(w.text()) for k, w in self.props.items() if k not in ("sub", "pitch", "neck")
+        }
+        spec = dict(fix=[dict(box=fixture)], loads=loads, cases=dict(load=forces), material=props)
+        self.settings = C.QTemporaryFile(self)
+        if not self.settings.open():
+            raise OSError(self.settings.errorString())
+        self.settings.write(json.dumps(spec, allow_nan=False).encode())
+        self.settings.close()
+        args = [
+            str(HERE / "layerfea.py"),
+            "full",
+            self.file.text(),
+            self.settings.fileName(),
+            "--plate",
+            str(self.plate.value()),
+            "--pitch",
+            str(float(self.props["pitch"].text())),
+            "--sub",
+            str(int(self.props["sub"].text())),
+            "-o",
+            str(self.out),
+        ]
+        if self.obj.text().strip():
+            args += ["--object-id", self.obj.text().strip()]
+        return args
+
     def solve(self):
         if not Path(self.file.text()).is_file():
             self.pick()
@@ -495,6 +587,12 @@ class Window(Q.QMainWindow):
         ]:
             if w.text().strip():
                 args += ["--" + k, *w.text().split()]
+        if self.precise.isChecked():
+            try:
+                args = self.full_arguments()
+            except (ValueError, OSError) as exc:
+                Q.QMessageBox.warning(self, "정밀 해석", str(exc))
+                return
         self.job = C.QProcess(self)
         self.job.finished.connect(self.done)
         self.job.errorOccurred.connect(self.problem)
@@ -520,7 +618,9 @@ class Window(Q.QMainWindow):
             self.status.setText("해석 실패")
             Q.QMessageBox.warning(self, "해석 실패", text or "입력한 범위와 단위를 확인하세요.")
         else:
-            self.read(self.out / "result.json")
+            self.read(
+                self.out if (self.out / "surface.json").exists() else self.out / "result.json"
+            )
 
     def critical(self):
         if self.m is not None and self.spots:
@@ -643,8 +743,19 @@ class Window(Q.QMainWindow):
 
 if __name__ == "__main__":
     app = Q.QApplication(sys.argv)
-    window = Window()
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    if path and (
+        (path.is_file() and (path.parent / "surface_fields.npy").exists())
+        or (
+            path.is_dir() and ((path / "surface.json").exists() or any(path.glob("*/surface.json")))
+        )
+    ):
+        from fineviewer import Window as RoadWindow
+
+        window = RoadWindow(path)
+    else:
+        window = Window()
+        if path:
+            window.read(path)
     window.show()
-    if len(sys.argv) > 1:
-        window.read(Path(sys.argv[1]))
     sys.exit(app.exec())

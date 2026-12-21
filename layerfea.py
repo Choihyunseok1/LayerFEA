@@ -191,6 +191,11 @@ def worker(args):
     for i, case in enumerate(json.loads((root / "inputs.json").read_text(encoding="utf8"))):
         out = root if args.single else root / f"case-{i + 1:02}"
         try:
+            if case.get("analysis") == "full-grid":
+                from finejob import run
+
+                records.extend(run(case, out))
+                continue
             result = calculate(case, out)
             records.append(dict(case=i + 1, ok=True, **compact(result)))
         except Exception as exc:
@@ -318,7 +323,20 @@ def launch(args):
             raise ValueError("Codex CLI is missing")
     if args.on_complete is not None and not args.on_complete:
         raise ValueError("Missing callback executable")
-    if args.action == "batch":
+    if args.action == "full":
+        cases = [
+            dict(
+                analysis="full-grid",
+                input=str(Path(args.input).resolve()),
+                spec=json.loads(Path(args.spec).read_text(encoding="utf-8-sig")),
+                plate=args.plate,
+                object_id=args.object_id,
+                pitch=args.pitch,
+                sub=args.sub,
+                sweep=not args.no_sweep,
+            )
+        ]
+    elif args.action == "batch":
         src = Path(args.input).resolve()
         cases = json.loads(src.read_text(encoding="utf-8-sig"))
         if not isinstance(cases, list) or not 1 <= len(cases) <= 30:
@@ -360,7 +378,7 @@ def launch(args):
     folder = Path(args.output or ("LayerFEA-" + job[:8])).resolve()
     folder.mkdir(exist_ok=False, parents=True)
     atomic(folder / "inputs.json", cases)
-    atomic(folder / "job.json", {"job": job, "single": args.action == "solve"})
+    atomic(folder / "job.json", {"job": job, "single": args.action in ("solve", "full")})
     args.directory = str(folder)
     if not args.background:
         return supervise(args)
@@ -410,7 +428,9 @@ def main(argv=None):
         epilog="""Install with python -m pip install -r requirements.txt
 Desktop viewer: python LayerFEA.pyw [run1/result.json]
 Example: python layerfea.py solve coupon.gcode --fix Z- --load Z+ --force 0 0 1 -o run1
-Large cases: install pypardiso with MKL, or crop with --bounds.
+Entire part: install requirements-gpu.txt and see python layerfea.py full -h.
+View full-resolution fields: python fineviewer.py <job directory>.
+For an assembled sparse solve install pypardiso with MKL, or crop with --bounds.
 Input: a planar, single-material Bambu Studio .gcode.3mf or .gcode with feature comments.
 Frame: bed X and Y, build direction Z. Re-slice after changing orientation or wall modifiers.
 Resolution: each layer is preserved. Choose XY pitch below critical holes/gaps and check convergence.
@@ -425,6 +445,37 @@ Alternatively append --background --on-complete python my_handler.py to receive 
 Check delivery.json for callback exit status. Keep the machine running until delivery.""",
     )
     sub = p.add_subparsers(dest="action", required=True)
+    fine = sub.add_parser(
+        "full",
+        help="Full Bambu part, CUDA multigrid, per-road 3D heatmap",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="""One constant-layer Bambu part, starting at the bed. Install requirements-gpu.txt.
+Use bed coordinates in mm. Each fix box holds all enclosed nodes. Each load selects
+exposed Z- or Z+ faces by centroid. The values in cases are total [Fx,Fy,Fz] in N
+for each patch in order. For the default all-direction search, use collinear forces.
+An optional material object overrides Material defaults (MPa and N/mm^3).
+Example JSON for coupon.gcode
+{"fix":[{"box":[-1,-1,0,5,3,0]}],
+ "loads":[{"box":[-1,-1,0.6,5,3,0.6],"side":"Z+"}],
+ "cases":{"push":[[0,0,-1]]}}
+python layerfea.py full coupon.gcode spec.json -o full-run
+python fineviewer.py full-run
+Result suffixes -1 specified load, -2 reverse, -3 worst direction.
+Grid Z follows layer increments. Bridge bead heights are used for the display;
+the mechanical model assigns each road footprint to its commanded layer.
+Finite areas use sampled overlap. These linear elastic indices depend on mesh,
+fixtures and calibration. Tiny edge contacts may inflate point maxima.""",
+    )
+    fine.add_argument("input")
+    fine.add_argument("spec", help="Fixture and load JSON")
+    fine.add_argument("-o", "--output", required=True)
+    fine.add_argument("--plate", type=int, default=1)
+    fine.add_argument("--object-id")
+    fine.add_argument("--pitch", type=float, default=0.32, help="Maximum XY cell in mm")
+    fine.add_argument("--sub", type=int, default=8, help="Footprint samples per edge")
+    fine.add_argument("--no-sweep", action="store_true")
+    fine.add_argument("--background", action="store_true")
+    callbacks(fine)
     one = sub.add_parser(
         "solve",
         description="Bed axes in mm. Crop limits: xmin ymin zmin xmax ymax zmax. Without a box select the outermost plane. A load or probe box selects all exposed quads of the specified orientation within it. Use a fresh output folder.",
