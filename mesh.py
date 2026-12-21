@@ -11,7 +11,7 @@ QUADS = np.array(
 )
 
 
-def build(layers, bounds=None, pitch=1.0, sub=10, neck=0.80, max_elements=160000):
+def build(layers, bounds=None, pitch=1.0, sub=10, neck=1.00, max_elements=160000):
     if not (0 < pitch <= 50 and 2 <= sub <= 64 and 0 < neck <= 1):
         raise ValueError("Check pitch, subpixels (2..64) and contact width ratio (0..1].")
     if bounds is None:
@@ -145,4 +145,13 @@ def select(m, side, patch=None):
         mask &= ((xyz >= lo - 1e-7) & (xyz <= hi + 1e-7)).all(1)
     if not mask.any():
         raise ValueError(f"No selected faces on {side} at {edge:g} mm. Check bed coordinates.")
+    return mask
+
+
+def surface_patch(m, side, bounds):
+    xyz = m["p"][m["q"]].mean(1)
+    lo, hi = np.asarray(bounds, float).reshape(2, 3)
+    mask = (m["side"] == SIDES.index(side)) & ((xyz >= lo - 1e-6) & (xyz <= hi + 1e-6)).all(1)
+    if not mask.any():
+        raise ValueError("No surface of the chosen orientation in this box.")
     return mask

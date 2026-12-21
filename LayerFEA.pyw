@@ -22,6 +22,7 @@ FIELDS = [
     "변위  ·  mm",
     "압출선 점유율",
     "고정면과 하중면",
+    "층간 · 재료 통합 지수",
 ]
 UNITS = [
     "Bond index",
@@ -31,11 +32,14 @@ UNITS = [
     "Motion (mm)",
     "Fill",
     "Boundary",
+    "Peak index",
 ]
 SIDES = ["X-", "X+", "Y-", "Y+", "Z-", "Z+"]
 
 
 def scalar(m, k):
+    if k == 7:
+        return np.maximum(scalar(m, 0), m["bulk_ratio"])
     if k < 3:
         source = [m["ratio"], np.maximum(m["normal"], 0), m["shear"]][k]
         v = np.zeros(len(m["p"]))
@@ -53,6 +57,7 @@ def surface(m, k, cut, scale):
     points = m["p"] + scale * m["u"]
     active = m["layer"][m["owner"]] <= cut
     quads = m["q"][active]
+    owners = m["owner"][active]
     if k == 6:
         values = (m["fixed"].astype(float) + m["loaded"] * 2)[active]
     else:
@@ -62,6 +67,7 @@ def surface(m, k, cut, scale):
         cap = m["layer"] == cut
         outer = m["owner"][m["side"] == 1]
         cap[outer] = False
+        owners = np.r_[owners, np.flatnonzero(cap)]
         quads = np.vstack((quads, m["t"][cap, 4:]))
         values = np.r_[values, np.zeros(cap.sum()) if k == 6 else data[cap]]
     poly = vtk.vtkPolyData()
@@ -75,6 +81,9 @@ def surface(m, k, cut, scale):
     )
     poly.SetPolys(cells)
     poly.GetCellData().SetScalars(numpy_to_vtk(np.ascontiguousarray(values), deep=True))
+    ids = numpy_to_vtk(np.ascontiguousarray(owners, dtype=np.int64), deep=True)
+    ids.SetName("element")
+    poly.GetCellData().AddArray(ids)
     return poly
 
 
@@ -119,11 +128,23 @@ class Window(Q.QMainWindow):
         btn = Q.QPushButton("저장한 결과 열기  ·  result.json")
         btn.clicked.connect(self.open_result)
         bar.addWidget(btn)
+        self.catalog = combo([])
+        self.catalog.activated.connect(self.select_result)
+        self.catalog.setVisible(False)
+        bar.addWidget(self.catalog)
+        self.mode = combo(["사용 하중", "반대 방향", "가장 약한 방향 · 같은 힘"])
+        self.mode.setEnabled(False)
+        self.mode.currentIndexChanged.connect(self.change_case)
+        bar.addWidget(self.mode)
         self.info = Q.QLabel("")
         self.info.setWordWrap(True)
         self.info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
         bar.addWidget(self.info)
-        self.field = combo(FIELDS)
+        self.picktext = Q.QLabel("3D 모델의 관심 부위를 우클릭하세요.")
+        self.picktext.setWordWrap(True)
+        self.picktext.setStyleSheet("color:#75e8d3")
+        bar.addWidget(self.picktext)
+        self.field = combo(FIELDS, 7)
         bar.addWidget(self.field)
         options = Q.QFormLayout()
         bar.addLayout(options)
@@ -140,7 +161,18 @@ class Window(Q.QMainWindow):
         bar.addWidget(self.focus)
         self.field.currentIndexChanged.connect(self.draw)
         self.scale.currentIndexChanged.connect(self.draw)
+        self.slider = Q.QSlider(C.Qt.Horizontal)
+        self.slider.setTracking(False)
+        self.slider.valueChanged.connect(self.cut.setValue)
+        self.cut.valueChanged.connect(self.slider.setValue)
         self.cut.valueChanged.connect(self.draw)
+        bar.addWidget(self.slider)
+        self.hotspots = combo([])
+        self.hotspots.activated.connect(self.zoom_spot)
+        bar.addWidget(self.hotspots)
+        self.autoscale = Q.QCheckBox("색 범위를 이 부품의 최대값에 맞춤")
+        self.autoscale.toggled.connect(self.draw)
+        bar.addWidget(self.autoscale)
         self.focus.toggled.connect(self.draw)
         fit = Q.QPushButton("3D 보기 초기화")
         fit.clicked.connect(self.fit)
@@ -175,8 +207,25 @@ class Window(Q.QMainWindow):
         layout.addRow("하중 범위", self.patch)
         self.force = Q.QLineEdit("0 0 1")
         layout.addRow("힘 XYZ  ·  N", self.force)
+        self.fixture = Q.QLineEdit()
+        self.fixture.setPlaceholderText("선택한 고정면의 범위")
+        layout.addRow("고정 범위", self.fixture)
+        self.opposite = Q.QLineEdit()
+        self.opposite.setPlaceholderText("비틀림용 반대 힘 영역")
+        layout.addRow("반대 하중 범위", self.opposite)
+        self.rootbox = Q.QLineEdit()
+        self.rootbox.setPlaceholderText("뿌리의 국부 최대값 별도 계산")
+        layout.addRow("뿌리 범위", self.rootbox)
+        self.travel = Q.QLineEdit()
+        self.travel.setPlaceholderText("스냅 해제량 · 비우면 힘으로 계산")
+        layout.addRow("해제 변위 mm", self.travel)
+        self.probe = Q.QLineEdit()
+        self.probe.setPlaceholderText("걸림턱 위치 · 생략 시 하중면")
+        layout.addRow("걸림턱 범위", self.probe)
+        self.probe_side = combo(["하중면과 같음", *SIDES])
+        layout.addRow("걸림턱 방향", self.probe_side)
         hint = Q.QLabel(
-            "영역과 범위는 최소 X Y Z, 최대 X Y Z 순서입니다. 고정면은 X- Y+ Z-처럼 공백으로 구분합니다. 가장 바깥 평면을 선택합니다."
+            "영역과 범위는 최소 X Y Z, 최대 X Y Z 순서입니다. 고정면은 X- Y+ Z-처럼 공백으로 구분합니다. 범위가 없는 면은 가장 바깥 평면입니다. 해제 변위 입력 시 힘은 방향만 사용합니다."
         )
         hint.setWordWrap(True)
         layout.addRow(hint)
@@ -184,7 +233,7 @@ class Window(Q.QMainWindow):
         for name, label, value in [
             ("pitch", "격자 간격 mm", 1),
             ("sub", "세부 표본 수", 10),
-            ("neck", "접합 폭 비율", 0.8),
+            ("neck", "선폭 대비 접합 폭", 1.0),
             ("modulus", "기본 탄성률 MPa", 1800),
             ("poisson", "포아송비", 0.32),
             ("along", "경로 추가 탄성률 MPa", 650),
@@ -219,6 +268,10 @@ class Window(Q.QMainWindow):
         self.axes.SetViewport(0.01, 0.01, 0.17, 0.17)
         self.axes.SetEnabled(1)
         self.axes.InteractiveOff()
+        self.vtk.GetRenderWindow().GetInteractor().AddObserver(
+            "RightButtonPressEvent", self.inspect, 1.0
+        )
+        self.model_actor = None
 
     def pick(self):
         src = Q.QFileDialog.getOpenFileName(
@@ -232,31 +285,158 @@ class Window(Q.QMainWindow):
         if path:
             self.read(Path(path))
 
+    def select_result(self, i):
+        if i >= 0:
+            self.read(Path(self.catalog.itemData(i)))
+
+    def change_case(self, *_):
+        if not hasattr(self, "raw"):
+            return
+        ix = self.mode.currentIndex()
+        prefix = ["", "reverse_", "weak_"][ix]
+        base = self.base
+        rep = base if ix == 0 else (base["reverse"] if ix == 1 else base["weak_direction"]["case"])
+        self.report = rep
+        self.m = self.raw.copy()
+        if prefix:
+            for k in ("u", "vm", "ratio", "normal", "shear", "bulk_ratio"):
+                self.m[k] = self.raw[prefix + k]
+        m = self.m
+        forces = np.array(rep.get("patch_forces_N", [rep["force_N"]]))
+        force = forces[np.linalg.norm(forces, axis=1).argmax()]
+        i = rep["interface"]
+        info = [
+            "주 하중 XYZ   " + "  ".join(f"{v:.2f}" for v in force) + " N",
+            f"최대 변위   {rep['max_displacement_mm']:.3g} mm    재료 지수   {rep['bulk_max_index']:.2f}",
+        ]
+        if i:
+            info.append(
+                f"층간 최대   {i['max_index']:.3f}     면적 P99   {i['area_p99_index']:.3f}"
+            )
+            info.append(
+                "최대 위치   %d → %d층   ·   Z %.2f mm"
+                % (*i["critical_layers"], i["critical_xyz_mm"][2])
+            )
+        if ix == 0 and base.get("snap"):
+            snap = base["snap"]
+            info.append(f"해제 {snap['travel_mm']:.2f} mm   ·   누름 {snap['press_N']:.2f} N")
+            info.append(f"최대 주인장 변형률   {snap['peak_tensile_strain_pct']:.3f}%")
+        if i:
+            if "over_limit_area_mm2" in i:
+                info.append(f"기준 이상 접합 면적 합   {i['over_limit_area_mm2']:.4g} mm²")
+            if i.get("near_constraints"):
+                info.append("⚠ 고정면 또는 하중면에 인접한 최대값")
+            if i.get("very_small_sample"):
+                info.append("⚠ 매우 작은 면적의 최대값 · 격자 확인 필요")
+        if rep.get("root"):
+            info.append(f"뿌리 최대 등가 응력   {rep['root']['bulk_vm_MPa']:.2f} MPa")
+        if rep.get("couple_Nmm"):
+            info.append(f"모멘트   {np.linalg.norm(rep['couple_Nmm']):.2f} N·mm")
+        info.append(f"접합 폭 가정   {base.get('neck', 1) * 100:g}%  ·  선형 해석")
+        self.info.setText("\n".join(info))
+        self.picktext.setText("3D 모델의 관심 부위를 우클릭하세요.")
+        self.spots = []
+        self.hotspots.clear()
+        if len(m["ratio"]):
+            XYZ = m["p"][m["bond"][:, 0]]
+            distance = max(1.0, 2 * max(m["size"]))
+            for j in np.argsort(-m["ratio"]):
+                if all(np.linalg.norm(XYZ[j] - XYZ[h]) >= distance for h in self.spots):
+                    self.spots.append(j)
+                    self.hotspots.addItem(
+                        f"층간 {len(self.spots)}위   ·   {m['pairs'][j, 0]}층   ·   {m['ratio'][j]:.3f}"
+                    )
+                    if len(self.spots) == 5:
+                        break
+        self.cut.blockSignals(True)
+        self.cut.setValue(self.cut.maximum())
+        self.cut.blockSignals(False)
+        self.slider.setValue(self.cut.maximum())
+        self.draw()
+
+    def zoom_spot(self, i):
+        if i < 0 or not self.spots:
+            return
+        j = self.spots[i]
+        self.hotspots.setCurrentIndex(i)
+        self.cut.setValue(int(self.m["pairs"][j, 0]))
+        self.field.setCurrentIndex(0)
+        self.focus.setChecked(True)
+        self.scale.setCurrentIndex(0)
+        pt = self.m["p"][self.m["bond"][j, 0]]
+        self.picktext.setText(
+            "XYZ  %.2f  %.2f  %.2f mm\n수직 %.3f  ·  전단 %.3f MPa"
+            % (*pt, self.m["normal"][j], self.m["shear"][j])
+        )
+        self.draw()
+        cam = self.ren.GetActiveCamera()
+        cam.SetFocalPoint(*pt)
+        cam.SetPosition(*(pt + [0, 0, 100]))
+        cam.SetViewUp(0, 1, 0)
+        cam.ParallelProjectionOn()
+        cam.SetParallelScale(max(7, 4 * max(self.m["size"])))
+        self.ren.ResetCameraClippingRange()
+        self.vtk.GetRenderWindow().Render()
+
+    def inspect(self, caller, event):
+        if self.model_actor is None:
+            return
+        picker = vtk.vtkCellPicker()
+        picker.PickFromListOn()
+        picker.AddPickList(self.model_actor)
+        picker.SetTolerance(0.0003)
+        if not picker.Pick(*caller.GetEventPosition(), 0, self.ren):
+            return
+        i = picker.GetCellId()
+        if i < 0:
+            return
+        e = int(self.poly.GetCellData().GetArray("element").GetTuple1(i))
+        m = self.m
+        pos = m["p"][m["t"][e]].mean(0)
+        self.picktext.setText(
+            f"{m['layer'][e]}층    XYZ  %.2f  %.2f  %.2f mm\n층간 %.3f  ·  재료 %.3f MPa  ·  점유 %.0f%%"
+            % (*pos, scalar(m, 0)[e], m["vm"][e], m["frac"][e].sum() * 100)
+        )
+
     def read(self, path):
         try:
+            if path.is_dir():
+                path = next(iter(sorted(path.glob("*/result.json"))), path / "result.json")
+            files = sorted(path.parent.parent.glob("*/result.json"))
+            self.catalog.clear()
+            for f in files:
+                if (f.parent / "fields.npz").is_file():
+                    self.catalog.addItem(f.parent.name, str(f))
+            self.catalog.setVisible(self.catalog.count() > 1)
+            self.catalog.setCurrentIndex(self.catalog.findData(str(path)))
             report = json.loads(path.read_text(encoding="utf8"))
             with np.load(path.with_name("fields.npz"), allow_pickle=False) as data:
                 m = dict(data)
-            self.report = report
-            self.m = m
+            self.raw = m
+            self.base = report
+            self.mode.blockSignals(True)
+            self.mode.setCurrentIndex(0)
+            self.mode.blockSignals(False)
+            self.mode.setEnabled("weak_direction" in report and "weak_ratio" in m)
             self.status.setText(
                 f"{report['source'].get('printer_model', 'Bambu Studio')}    /    {report['layers']}개 층   ·   {report['elements']:,}요소"
             )
-            i = report["interface"]
-            txt = f"최대 변위   {report['max_displacement_mm']:.4g} mm\n"
-            if i:
-                txt += f"층간 최대 지수   {i['max_index']:.3f}   /   면적 P99   {i['area_p99_index']:.3f}\n"
-                txt += "최대 위치   %d → %d층   ·   Z %.2f mm" % (
-                    *i["critical_layers"],
-                    i["critical_xyz_mm"][2],
-                )
-            self.info.setText(txt)
+            self.travel.setText(str((report.get("snap") or {}).get("travel_mm", "")))
             opt = report.get("options", {})
             self.fix.setText(" ".join(opt.get("fix", [])))
+            for widget, key in [
+                (self.opposite, "opposite"),
+                (self.rootbox, "root"),
+                (self.fixture, "fixture_patch"),
+            ]:
+                widget.setText(" ".join(map(str, opt.get(key) or [])))
+            self.probe.setText(" ".join(map(str, opt.get("probe") or [])))
+            self.probe_side.setCurrentText(opt.get("probe_side") or "하중면과 같음")
             self.load.setCurrentText(opt.get("load", "Z+"))
             self.patch.setText(" ".join(map(str, opt.get("patch") or [])))
             self.bounds.setText(" ".join(map(str, opt.get("bounds") or [])))
-            self.force.setText(" ".join(map(str, report["force_N"])))
+            forces = np.asarray(report.get("patch_forces_N", [report["force_N"]]))
+            self.force.setText(" ".join(map(str, forces[np.linalg.norm(forces, axis=1).argmax()])))
             self.file.clear()
             self.plate.setValue(int(report["source"]["plate"]))
             self.obj.setText(str(report["source"].get("object_id") or ""))
@@ -268,7 +448,10 @@ class Window(Q.QMainWindow):
             self.cut.setRange(int(m["layer"].min()), int(m["layer"].max()))
             self.cut.setValue(self.cut.maximum())
             self.cut.blockSignals(False)
-            self.draw()
+            self.slider.blockSignals(True)
+            self.slider.setRange(self.cut.minimum(), self.cut.maximum())
+            self.slider.blockSignals(False)
+            self.change_case()
             self.fit()
         except Exception as exc:
             Q.QMessageBox.warning(self, "결과 읽기", str(exc))
@@ -297,7 +480,14 @@ class Window(Q.QMainWindow):
             "-o",
             str(self.out),
         ]
+        if self.probe_side.currentIndex() > 0:
+            args += ["--probe-side", self.probe_side.currentText()]
         for k, w in [
+            ("fixture-patch", self.fixture),
+            ("opposite", self.opposite),
+            ("root", self.rootbox),
+            ("travel", self.travel),
+            ("probe", self.probe),
             ("object-id", self.obj),
             ("bounds", self.bounds),
             ("patch", self.patch),
@@ -333,19 +523,8 @@ class Window(Q.QMainWindow):
             self.read(self.out / "result.json")
 
     def critical(self):
-        if not self.report or not self.report["interface"]:
-            return
-        self.cut.setValue(self.report["interface"]["critical_layers"][0])
-        self.field.setCurrentIndex(0)
-        self.focus.setChecked(True)
-        self.scale.setCurrentIndex(0)
-        cam = self.ren.GetActiveCamera()
-        cam.SetFocalPoint(0, 0, 0)
-        cam.SetPosition(0, 0, 1)
-        cam.SetViewUp(0, 1, 0)
-        cam.ParallelProjectionOn()
-        self.ren.ResetCamera()
-        self.vtk.GetRenderWindow().Render()
+        if self.m is not None and self.spots:
+            self.zoom_spot(0)
 
     def fit(self):
         cam = self.ren.GetActiveCamera()
@@ -370,7 +549,7 @@ class Window(Q.QMainWindow):
             for i, col in enumerate([(0.49, 0.57, 0.65), (0.08, 0.93, 0.77), (1.0, 0.48, 0.16)]):
                 lut.AddRGBPoint(i, *col)
         else:
-            if k in [0, 5]:
+            if k == 5 or (k in [0, 7] and not self.autoscale.isChecked()):
                 hi = 1.0
             for fraction, col in [
                 (0, (0.1, 0.27, 0.56)),
@@ -399,13 +578,50 @@ class Window(Q.QMainWindow):
         actor.GetProperty().SetAmbient(0.42)
         actor.GetProperty().SetDiffuse(0.58)
         self.ren.AddActor(actor)
+        self.poly = poly
+        self.model_actor = actor
+        # Show applied forces at their own patches, including opposite forces in a couple.
+        if "load_masks" in m:
+            patches = m["load_masks"]
+        else:
+            patches = [m["loaded"]]
+        forces = self.report.get("patch_forces_N", [self.report["force_N"]])
+        for mask, force in zip(patches, forces):
+            mag = np.linalg.norm(force)
+            if not mag or not mask.any():
+                continue
+            start = m["p"][m["q"][mask]].mean(axis=(0, 1))
+            if start[2] > m["p"][m["t"][m["layer"] <= self.cut.value(), 4], 2].max() + 1e-5:
+                continue
+            direction = np.array(force) / mag
+            length = 0.17 * np.linalg.norm(np.ptp(m["p"], axis=0))
+            arrow = vtk.vtkArrowSource()
+            trans = vtk.vtkTransform()
+            trans.Translate(*(start - direction * length))
+            angle = np.degrees(np.arccos(np.clip(direction[0], -1, 1)))
+            axis = np.cross([1.0, 0, 0], direction)
+            trans.RotateWXYZ(angle, *(axis if np.linalg.norm(axis) > 1e-9 else [0, 0, 1]))
+            trans.Scale(length, length, length)
+            mapper = vtk.vtkPolyDataMapper()
+            mapper.SetInputConnection(arrow.GetOutputPort())
+            pointer = vtk.vtkActor()
+            pointer.SetMapper(mapper)
+            pointer.SetUserTransform(trans)
+            pointer.GetProperty().SetColor(1.0, 0.79, 0.25)
+            pointer.PickableOff()
+            self.ren.AddActor(pointer)
         if self.focus.isChecked() and len(m["ratio"]):
-            node = m["bond"][m["ratio"].argmax(), 0]
+            node = m["bond"][self.spots[max(0, self.hotspots.currentIndex())], 0]
             if m["p"][node, 2] <= m["p"][m["t"][m["layer"] <= self.cut.value(), 4], 2].max() + 1e-6:
                 pos = m["p"][node] + scale * m["u"][node]
                 src = vtk.vtkSphereSource()
                 src.SetCenter(*pos)
-                src.SetRadius(np.linalg.norm(np.ptp(m["p"], axis=0)) * 0.024)
+                src.SetRadius(
+                    min(
+                        max(0.35, np.linalg.norm(np.ptp(m["p"], axis=0)) * 0.017),
+                        max(1.0, max(m["size"]) * 0.7),
+                    )
+                )
                 marker = vtk.vtkPolyDataMapper()
                 marker.SetInputConnection(src.GetOutputPort())
                 dot = vtk.vtkActor()

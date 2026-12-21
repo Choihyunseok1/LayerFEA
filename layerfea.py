@@ -79,8 +79,9 @@ def write_interfaces(folder, m, r):
 def calculate(options, folder):
     import numpy as np
 
-    from fem import Material, solve
+    from fem import Material
     from mesh import build, select
+    from modes import analyze
     from paths import read
 
     start = time.monotonic()
@@ -93,13 +94,46 @@ def calculate(options, folder):
     layers, meta = read(src, options.get("plate", 1), options.get("object_id"), b)
     pitch = options.get("pitch", 1.0)
     sub = options.get("sub", 10)
-    neck = options.get("neck", 0.8)
+    neck = options.get("neck", 1.0)
     m = build(layers, b, pitch, sub, neck)
+    from mesh import surface_patch
+
     fixed = np.logical_or.reduce(
-        [select(m, s, options.get("fixture_patch")) for s in options["fix"]]
+        [
+            surface_patch(m, s, options["fixture_patch"])
+            if options.get("fixture_patch")
+            else select(m, s)
+            for s in options["fix"]
+        ]
     )
-    loaded = select(m, options["load"], options.get("patch"))
-    fields, summary = solve(m, fixed, loaded, options["force"], mat, options.get("engine", "auto"))
+    loaded = select(m, options["load"])
+    if options.get("patch"):
+        loaded = surface_patch(m, options["load"], options["patch"])
+    probe = (
+        surface_patch(m, options.get("probe_side") or options["load"], options["probe"])
+        if options.get("probe")
+        else None
+    )
+    if probe is not None and not options.get("travel"):
+        raise ValueError("Specify travel when using a probe")
+    opposite = (
+        surface_patch(m, options["load"], options["opposite"]) if options.get("opposite") else None
+    )
+    fields, summary = analyze(
+        m,
+        fixed,
+        loaded,
+        options["force"],
+        mat,
+        options.get("engine", "auto"),
+        options.get("travel"),
+        probe,
+        options.get("sweep", True),
+        opposite,
+        options.get("root"),
+    )
+    if probe is not None:
+        fields["probe"] = probe
     summary.update(
         source=meta,
         material=asdict(mat),
@@ -108,6 +142,7 @@ def calculate(options, folder):
         sub=sub,
         neck=neck,
         pitch=pitch,
+        overlap_model="nominal footprint" if neck == 1 else "user-specified contact width fraction",
         min_sampled_width_mm=float(min(s[:, 4].min() for _, _, _, s in layers)),
         samples_xy_mm=(m["size"] / sub).tolist(),
         assumptions=[
@@ -133,6 +168,9 @@ def compact(result):
     return dict(
         layers=result["layers"],
         pitch_mm=float(result["pitch"]),
+        weakest_load_xyz=(result.get("weak_direction") or {}).get("direction_xyz"),
+        weakest_index=(result.get("weak_direction") or {}).get("peak_index"),
+        snap_force_N=(result.get("snap") or {}).get("press_N"),
         weld_width_fraction=float(result["neck"]),
         max_shear_MPa=round(i["max_shear_MPa"], 5) if i else None,
         max_opening_MPa=round(i["max_opening_MPa"], 5) if i else None,
@@ -175,6 +213,9 @@ def command_for_codex(session, event):
                 "layers",
                 "pitch_mm",
                 "weld_width_fraction",
+                "weakest_load_xyz",
+                "weakest_index",
+                "snap_force_N",
                 "max_shear_MPa",
                 "max_opening_MPa",
                 "critical_xyz_mm",
@@ -216,16 +257,20 @@ def deliver(folder, event, session, handler):
             raise ValueError(
                 "Use a native executable or a Python script via python, not a shell wrapper."
             )
-        rc = subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
+        completed = subprocess.run(
+            [*args[:-1], "-"] if session else args,
+            input=args[-1].encode("utf8") if session else None,
+            stdin=None if session else subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             creationflags=HIDDEN,
             timeout=600,
             check=False,
-        ).returncode
+        )
+        rc = completed.returncode
         status = dict(state="delivered" if rc == 0 else "failed", exit_code=rc)
+        if rc:
+            status["diagnostic"] = (completed.stderr or b"").decode("utf8", "replace")[-1000:]
     except Exception as exc:
         status = dict(state="failed", error=type(exc).__name__, detail=str(exc)[:300])
     atomic(folder / "delivery.json", status)
@@ -293,6 +338,12 @@ def launch(args):
                 "neck",
                 "fix",
                 "fixture_patch",
+                "probe",
+                "probe_side",
+                "travel",
+                "sweep",
+                "opposite",
+                "root",
                 "load",
                 "patch",
                 "force",
@@ -366,7 +417,7 @@ Resolution: each layer is preserved. Choose XY pitch below critical holes/gaps a
 Model: linear HEX8 with raster volume and path stiffness; elastic springs over adjoining bead footprints.
 Index = sqrt((positive opening / tensile limit)^2 + (shear / shear limit)^2).
 Default material values are examples. Calibrate them with your own printed coupons.
-Validate local peaks and total contact area at multiple pitches. Not a certification of strength.
+Direction sweep solves three unit loads and replays the governing direction. Snap mode assumes linear elasticity without friction or contact updates. Validate peaks at multiple pitches. Not a certification of strength.
 Outputs: result.json, interfaces.csv, fields.npz. The supervisor emits one event.json per job.
 For a detached job append --background --notify-codex current inside Codex or specify a session UUID.
 This opts into one billable Codex CLI turn with numeric summaries. No polling and no automatic retries.
@@ -376,7 +427,7 @@ Check delivery.json for callback exit status. Keep the machine running until del
     sub = p.add_subparsers(dest="action", required=True)
     one = sub.add_parser(
         "solve",
-        description="Bed axes in mm. Crop limits: xmin ymin zmin xmax ymax zmax. Select outer planes by quad center. Use a fresh output folder.",
+        description="Bed axes in mm. Crop limits: xmin ymin zmin xmax ymax zmax. Without a box select the outermost plane. A load or probe box selects all exposed quads of the specified orientation within it. Use a fresh output folder.",
         epilog="Example: python layerfea.py solve coupon.gcode --fix Z- --load Z+ --force 0 0 1 -o run1 --background --notify-codex current",
     )
     batch = sub.add_parser(
@@ -400,6 +451,42 @@ Check delivery.json for callback exit status. Keep the machine running until del
     one.add_argument("--fix", nargs="+", required=True, choices=sides)
     one.add_argument("--load", choices=sides, required=True)
     one.add_argument(
+        "--opposite",
+        type=float,
+        nargs=6,
+        metavar="MM",
+        help="Apply an equal and opposite force to a second patch on the same side",
+    )
+    one.add_argument(
+        "--root",
+        type=float,
+        nargs=6,
+        metavar="MM",
+        help="Optional snap root box for local peak stress and bond index",
+    )
+    one.add_argument(
+        "--travel",
+        type=float,
+        metavar="MM",
+        help="Snap opening travel along force direction. Scales force to hit average displacement at probe.",
+    )
+    one.add_argument(
+        "--probe",
+        type=float,
+        nargs=6,
+        metavar="MM",
+        help="Hook surface box in bed coordinates. Defaults to press patch.",
+    )
+    one.add_argument(
+        "--probe-side", choices=sides, help="Hook face direction. Defaults to load side."
+    )
+    one.add_argument(
+        "--no-sweep",
+        dest="sweep",
+        action="store_false",
+        help="Omit reverse, worst-direction scan and fields",
+    )
+    one.add_argument(
         "--force",
         type=float,
         nargs=3,
@@ -411,7 +498,7 @@ Check delivery.json for callback exit status. Keep the machine running until del
     one.add_argument("--sub", type=int, default=10, help="Samples per cell edge")
     for k, d, helptext in [
         ("pitch", 1.0, "Maximum XY element width, mm"),
-        ("neck", 0.8, "Weld to bead width ratio"),
+        ("neck", 1.0, "Nominal track overlap. Change only with material calibration"),
         ("modulus", 1800.0, "Isotropic matrix modulus, MPa"),
         ("poisson", 0.32, "Poisson ratio"),
         ("along", 650.0, "Additional axial road modulus, MPa"),

@@ -147,18 +147,11 @@ def weighted(v, w, q=0.99):
     return float(v[ix[np.searchsorted(w[ix].cumsum(), q * w.sum())]])
 
 
-def solve(m, fixed, loaded, force, mat=Material(), engine="auto"):
+def unit_fields(m, fixed, patches, mat=Material(), engine="auto"):
+    """Factor once. Each patch contributes three independent, resultant-normalized tractions."""
     mat.validate()
     p, t, q = m["p"], m["t"], m["q"]
-    force = np.asarray(force, float)
-    if force.shape != (3,) or not np.isfinite(force).all() or not np.linalg.norm(force):
-        raise ValueError("Force must be a finite nonzero 3-vector")
     fixed_nodes = np.unique(q[fixed])
-    faces = q[loaded]
-    if not len(fixed_nodes) or not len(faces):
-        raise ValueError("Missing fixture or load faces")
-    if np.intersect1d(fixed_nodes, faces).size:
-        raise ValueError("Fixture and loaded nodes overlap. Move or narrow the patch.")
     links = np.vstack((np.column_stack((t[:, 0].repeat(7), t[:, 1:].ravel())), m["bond"]))
     n = len(p)
     graph = sp.coo_matrix((np.ones(len(links)), links.T), shape=(n, n))
@@ -167,31 +160,76 @@ def solve(m, fixed, loaded, force, mat=Material(), engine="auto"):
         raise ValueError(
             f"Unrestrained component among {count} bodies. Check actual layer overlap, sampling or fixture."
         )
-    pts = p[faces]
-    area = np.linalg.norm(np.cross(pts[:, 1] - pts[:, 0], pts[:, 3] - pts[:, 0]), axis=1)
-    # Lump the total specified load over the selected geometric patch.
-    F = np.zeros((n, 3))
-    np.add.at(F, faces, area[:, None, None] * force / (4 * area.sum()))
-    F = F.ravel()
+
+    if not len(fixed_nodes):
+        raise ValueError("Missing fixture")
+    F = np.zeros((3 * n, 3 * len(patches)))
+    areas = []
+    for k, mask in enumerate(patches):
+        faces = q[mask]
+        if not len(faces):
+            raise ValueError("No loaded faces in selected patch")
+        if np.intersect1d(fixed_nodes, faces).size:
+            raise ValueError("Load and fixture overlap")
+        pts = p[faces]
+        area = np.linalg.norm(np.cross(pts[:, 1] - pts[:, 0], pts[:, 3] - pts[:, 0]), axis=1)
+        areas.append(area.sum())
+        for i in range(3):
+            np.add.at(F[:, 3 * k + i], 3 * faces + i, area[:, None] / (4 * area.sum()))
     free = np.ones(n, bool)
     free[fixed_nodes] = False
     free = free.repeat(3)
     K = assemble(m, mat)
-    u = np.zeros_like(F)
-    u[free], backend = linear(K, F, free, engine)
-    r = K @ u + K.T @ u - K.diagonal() * u - F
-    residual = np.linalg.norm(r[free]) / np.linalg.norm(F)
-    reaction = r[~free].reshape(-1, 3).sum(0)
-    balance = np.linalg.norm(reaction + force) / np.linalg.norm(force)
+    U = np.zeros_like(F)
+    U[free], backend = linear(K, F, free, engine)
+    R = K @ U + K.T @ U - K.diagonal()[:, None] * U - F
+    residual = np.linalg.norm(R[free], axis=0) / np.linalg.norm(F, axis=0)
+    reaction = R[~free].reshape(-1, 3, F.shape[1]).sum(0)
+    err = np.linalg.norm(reaction + np.tile(np.eye(3), len(patches)), axis=0)
     if (
-        not np.isfinite(u).all()
-        or not np.isfinite(residual + balance)
-        or max(residual, balance) > 1e-5
+        not np.isfinite(U).all()
+        or not np.isfinite(residual + err).all()
+        or max(residual.max(), err.max()) > 1e-5
     ):
-        raise RuntimeError(
-            "Singular or inaccurate solve. Check fixture, direction, contact and bounds."
-        )
-    u = u.reshape(-1, 3)
+        raise RuntimeError("Singular or inaccurate solve. Check contact or fixture.")
+    return dict(
+        U=U,
+        forces=F,
+        fixed=fixed,
+        patches=patches,
+        areas=np.array(areas),
+        reaction=reaction,
+        backend=backend,
+        residual=residual,
+        count=count,
+        dofs=int(free.sum()),
+    )
+
+
+def solve(m, fixed, loaded, force, mat=Material(), engine="auto"):
+    return response(m, unit_fields(m, fixed, [loaded], mat, engine), force, mat)
+
+
+def response(m, basis, loads, mat=Material()):
+    p, t = m["p"], m["t"]
+    n = len(p)
+    coef = np.asarray(loads, float).ravel()
+    if (
+        not np.isfinite(coef).all()
+        or coef.shape != (basis["U"].shape[1],)
+        or not np.linalg.norm(coef)
+    ):
+        raise ValueError("Specify one finite XYZ vector for each patch")
+    force = coef.reshape(-1, 3).sum(0)
+    reaction = basis["reaction"] @ coef
+    balance = np.linalg.norm(force + reaction) / np.linalg.norm(coef)
+    residual = basis["residual"].max()
+    backend = basis["backend"]
+    count = basis["count"]
+    fixed = basis["fixed"]
+    active = np.flatnonzero(np.linalg.norm(coef.reshape(-1, 3), axis=1))
+    loaded = np.logical_or.reduce([basis["patches"][i] for i in active])
+    u = (basis["U"] @ coef).reshape(-1, 3)
     a, b = m["bond"].T
     jump = u[b] - u[a]
     normal = mat.kn * jump[:, 2]
@@ -231,12 +269,13 @@ def solve(m, fixed, loaded, force, mat=Material(), engine="auto"):
         components=count,
         nodes=n,
         elements=len(t),
-        dofs=int(free.sum()),
+        dofs=basis["dofs"],
         layers=len(np.unique(m["layer"])),
         interface_nodes=len(a),
         cell_xy_mm=m["size"].tolist(),
         heights_mm=np.unique(m["h"]).tolist(),
-        load_patch_mm2=float(area.sum()),
+        load_patch_mm2=float(basis["areas"][active].sum()),
+        patch_forces_N=coef.reshape(-1, 3).tolist(),
         force_N=force.tolist(),
         reaction_N=reaction.tolist(),
         relative_residual=float(residual),

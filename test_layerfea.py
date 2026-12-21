@@ -164,6 +164,25 @@ class Events(unittest.TestCase):
                 deliver(Path(d), ev, session, None)
             run.assert_called_once()
 
+    def test_failed_codex_delivery_is_inspectable_and_not_repeated(self):
+        ev = {"ok": True, "job": str(uuid.uuid4()), "cases": [{"case": 1, "ok": True}]}
+        session = str(uuid.uuid4())
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("layerfea.shutil.which", return_value="codex"),
+            patch("layerfea.subprocess.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 1, stderr=b"simulated CLI error")
+            self.assertFalse(deliver(Path(d), ev, session, None))
+            status = json.loads((Path(d) / "delivery.json").read_text())
+            self.assertEqual(status["state"], "failed")
+            self.assertEqual(status["diagnostic"], "simulated CLI error")
+            self.assertEqual(run.call_args.args[0][-2:], [session, "-"])
+            self.assertIn(ev["job"], run.call_args.kwargs["input"].decode())
+            with self.assertRaises(FileExistsError):
+                deliver(Path(d), ev, session, None)
+            run.assert_called_once()
+
     def test_success_and_failure_callback(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
