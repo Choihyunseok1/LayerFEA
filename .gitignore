@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.ruff_cache/
+.venv/
+*.3mf
+*.gcode
+!coupon.gcode
+*.npz
+*.lnk
+**/job.json
+**/event.json
+**/outcome.json
+**/delivery.json
+**/inputs.json
+**/interfaces.csv
+**/result.json
