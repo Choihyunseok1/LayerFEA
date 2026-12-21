@@ -132,6 +132,12 @@ def compact(result):
     i = result["interface"]
     return dict(
         layers=result["layers"],
+        pitch_mm=float(result["pitch"]),
+        weld_width_fraction=float(result["neck"]),
+        max_shear_MPa=round(i["max_shear_MPa"], 5) if i else None,
+        max_opening_MPa=round(i["max_opening_MPa"], 5) if i else None,
+        critical_xyz_mm=[round(x, 4) for x in i["critical_xyz_mm"]] if i else None,
+        critical_tributary_mm2=round(i["critical_tributary_mm2"], 7) if i else None,
         deflection_mm=round(result["max_displacement_mm"], 6),
         reaction_N=[round(x, 6) for x in result["reaction_N"]],
         bond_peak=round(i["max_index"], 5) if i else None,
@@ -167,6 +173,12 @@ def command_for_codex(session, event):
                 "case",
                 "ok",
                 "layers",
+                "pitch_mm",
+                "weld_width_fraction",
+                "max_shear_MPa",
+                "max_opening_MPa",
+                "critical_xyz_mm",
+                "critical_tributary_mm2",
                 "deflection_mm",
                 "reaction_N",
                 "bond_peak",
@@ -179,7 +191,7 @@ def command_for_codex(session, event):
     ]
     msg = (
         "LayerFEA 작업이 종료되었습니다. 아래 계산 결과를 한 번만 한국어로 간단히 알려주세요. "
-        "추가 작업, 재실행, 대기 없이 끝내세요. bond_peak와 bond_p99는 가정한 강도 대비 "
+        "도구 호출, 재실행, 대기 없이 끝내세요. weld_width_fraction은 압출선 폭 중 접합된다고 가정한 비율입니다. bond_peak와 bond_p99는 가정한 강도 대비 "
         "층간 지수의 최대와 면적 가중 99백분위입니다. 물리 시험 결과가 아닙니다. "
         + json.dumps(
             dict(job=str(uuid.UUID(event["job"])), ok=event["ok"], cases=reports), allow_nan=False
