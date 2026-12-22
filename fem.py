@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
+from safety import margins
+
 
 @dataclass(frozen=True)
 class Material:
@@ -23,7 +25,8 @@ class Material:
     def validate(self):
         if (
             not np.isfinite(list(asdict(self).values())).all()
-            or min(self.modulus, self.kn, self.kt, self.tensile, self.shear, self.bulk) <= 0
+            or min(self.modulus, self.kn, self.kt, self.tensile, self.shear, self.bulk)
+            <= 0
             or self.along < 0
             or not -1 < self.poisson < 0.5
         ):
@@ -62,7 +65,11 @@ def strain_matrix(xyz, size):
     d = np.empty((3, 8))
     for i in range(3):
         yz = [j for j in range(3) if j != i]
-        d[i] = CORNERS[:, i] * np.prod(1 + CORNERS[:, yz] * xyz[yz], axis=1) / (4 * size[i])
+        d[i] = (
+            CORNERS[:, i]
+            * np.prod(1 + CORNERS[:, yz] * xyz[yz], axis=1)
+            / (4 * size[i])
+        )
     B = np.zeros((6, 24))
     B[0, 0::3], B[1, 1::3], B[2, 2::3] = d
     B[3, 0::3], B[3, 1::3] = d[1], d[0]
@@ -95,7 +102,9 @@ def assemble(m, mat):
         els = np.flatnonzero(m["h"] == h)
         for start in range(0, len(els), 2048):
             ix = els[start : start + 2048]
-            dof = (3 * m["t"][ix, :, None] + np.arange(3, dtype=np.int32)).reshape(-1, 24)
+            dof = (3 * m["t"][ix, :, None] + np.arange(3, dtype=np.int32)).reshape(
+                -1, 24
+            )
             a, b = dof[:, ii], dof[:, jj]
             end = pos + a.size
             row[pos:end] = np.minimum(a, b).ravel()
@@ -120,6 +129,15 @@ def assemble(m, mat):
 def linear(K, F, free, engine):
     A = K[free][:, free].tocsr()
     b = F[free].copy()
+    if engine == "auto":
+        from cuda_factor import try_cuda
+
+        factor = try_cuda(A, b.shape[1])
+        if factor is not None:
+            try:
+                return factor.solve(b), "cuDSS SPD"
+            finally:
+                factor.close()
     if engine != "scipy":
         try:
             dll = os.environ.get("PYPARDISO_MKL_RT")
@@ -136,8 +154,12 @@ def linear(K, F, free, engine):
             finally:
                 solver.free_memory(everything=True)
     if len(b) > 110000:
-        raise RuntimeError("Install pypardiso with MKL for this model, or reduce the region.")
-    return sp.linalg.spsolve(A + sp.triu(A, k=1).T, b, permc_spec="MMD_AT_PLUS_A"), "SciPy"
+        raise RuntimeError(
+            "Install pypardiso with MKL for this model, or reduce the region."
+        )
+    return sp.linalg.spsolve(
+        A + sp.triu(A, k=1).T, b, permc_spec="MMD_AT_PLUS_A"
+    ), "SciPy"
 
 
 def weighted(v, w, q=0.99):
@@ -152,7 +174,9 @@ def unit_fields(m, fixed, patches, mat=Material(), engine="auto"):
     mat.validate()
     p, t, q = m["p"], m["t"], m["q"]
     fixed_nodes = np.unique(q[fixed])
-    links = np.vstack((np.column_stack((t[:, 0].repeat(7), t[:, 1:].ravel())), m["bond"]))
+    links = np.vstack(
+        (np.column_stack((t[:, 0].repeat(7), t[:, 1:].ravel())), m["bond"])
+    )
     n = len(p)
     graph = sp.coo_matrix((np.ones(len(links)), links.T), shape=(n, n))
     count, labels = sp.csgraph.connected_components(graph, directed=False)
@@ -172,7 +196,9 @@ def unit_fields(m, fixed, patches, mat=Material(), engine="auto"):
         if np.intersect1d(fixed_nodes, faces).size:
             raise ValueError("Load and fixture overlap")
         pts = p[faces]
-        area = np.linalg.norm(np.cross(pts[:, 1] - pts[:, 0], pts[:, 3] - pts[:, 0]), axis=1)
+        area = np.linalg.norm(
+            np.cross(pts[:, 1] - pts[:, 0], pts[:, 3] - pts[:, 0]), axis=1
+        )
         areas.append(area.sum())
         for i in range(3):
             np.add.at(F[:, 3 * k + i], 3 * faces + i, area[:, None] / (4 * area.sum()))
@@ -212,7 +238,6 @@ def solve(m, fixed, loaded, force, mat=Material(), engine="auto"):
 
 def response(m, basis, loads, mat=Material()):
     p, t = m["p"], m["t"]
-    n = len(p)
     coef = np.asarray(loads, float).ravel()
     if (
         not np.isfinite(coef).all()
@@ -230,27 +255,8 @@ def response(m, basis, loads, mat=Material()):
     active = np.flatnonzero(np.linalg.norm(coef.reshape(-1, 3), axis=1))
     loaded = np.logical_or.reduce([basis["patches"][i] for i in active])
     u = (basis["U"] @ coef).reshape(-1, 3)
-    a, b = m["bond"].T
-    jump = u[b] - u[a]
-    normal = mat.kn * jump[:, 2]
-    shear = mat.kt * np.linalg.norm(jump[:, :2], axis=1)
-    ratio = np.hypot(np.maximum(normal, 0) / mat.tensile, shear / mat.shear)
-    # Mean strain at the cell centre, Cauchy stress in the filled part only.
-    c = stiffness(mat)
-    stress = np.empty((len(t), 6))
-    for h in np.unique(m["h"]):
-        ix = np.flatnonzero(m["h"] == h)
-        B = strain_matrix(np.zeros(3), [*m["size"], h])
-        strain = u[t[ix]].reshape(-1, 24) @ B.T
-        f = m["frac"][ix]
-        stress[ix] = np.einsum(
-            "nk,kij,nj->ni", f / f.sum(1, keepdims=True), c, strain, optimize=True
-        )
-    x, y, z, xy, yz, xz = stress.T
-    vm = np.sqrt(
-        0.5 * ((x - y) ** 2 + (y - z) ** 2 + (z - x) ** 2) + 3 * (xy * xy + yz * yz + xz * xz)
-    )
-    bulk_ratio = vm / mat.bulk
+    normal, shear, ratio, stress, vm, bulk_ratio = recover(m, u, mat)
+    a = m["bond"][:, 0]
     interface = None
     if len(a):
         j = ratio.argmax()
@@ -267,7 +273,7 @@ def response(m, basis, loads, mat=Material()):
     summary = dict(
         backend=backend,
         components=count,
-        nodes=n,
+        nodes=len(p),
         elements=len(t),
         dofs=basis["dofs"],
         layers=len(np.unique(m["layer"])),
@@ -283,6 +289,7 @@ def response(m, basis, loads, mat=Material()):
         max_displacement_mm=float(np.linalg.norm(u, axis=1).max()),
         bulk_vm_peak_MPa=float(vm.max()),
         bulk_max_index=float(bulk_ratio.max()),
+        safety_factor=margins(vm.max(), mat.bulk, ratio.max(initial=0)),
         interface=interface,
     )
     return dict(
@@ -296,3 +303,38 @@ def response(m, basis, loads, mat=Material()):
         loaded=loaded,
         stress=stress,
     ), summary
+
+
+def recovery_plan(m, mat):
+    # The per-cell road angles and the printed layer heights do not move with the load.
+    f = m["frac"]
+    tensors = np.einsum("nk,kij->nij", f / f.sum(1, keepdims=True), stiffness(mat))
+    groups = [
+        (np.flatnonzero(m["h"] == h), strain_matrix(np.zeros(3), [*m["size"], h]))
+        for h in np.unique(m["h"])
+    ]
+    return tensors, groups
+
+
+def recover(m, u, mat, plan=None):
+    """Recover layer tractions and solid stresses from nodal displacements."""
+    t = m["t"]
+    a, b = m["bond"].T
+    jump = u[b] - u[a]
+    normal = mat.kn * jump[:, 2]
+    shear = mat.kt * np.linalg.norm(jump[:, :2], axis=1)
+    ratio = np.hypot(np.maximum(normal, 0) / mat.tensile, shear / mat.shear)
+    # Mean strain at the cell centre, Cauchy stress in the filled part only.
+    tensors, groups = plan if plan is not None else recovery_plan(m, mat)
+    strain = np.empty((len(t), 6))
+    for ix, B in groups:
+        block = np.take(u, t[ix], axis=0).reshape(-1, 24)
+        strain[ix] = np.einsum("ij,kj->ik", block, B)
+    stress = np.einsum("nij,nj->ni", tensors, strain)
+    x, y, z, xy, yz, xz = stress.T
+    vm = np.sqrt(
+        0.5 * ((x - y) ** 2 + (y - z) ** 2 + (z - x) ** 2)
+        + 3 * (xy * xy + yz * yz + xz * xz)
+    )
+    bulk_ratio = vm / mat.bulk
+    return normal, shear, ratio, stress, vm, bulk_ratio

@@ -177,6 +177,10 @@ def compact(result):
         critical_xyz_mm=[round(x, 4) for x in i["critical_xyz_mm"]] if i else None,
         critical_tributary_mm2=round(i["critical_tributary_mm2"], 7) if i else None,
         deflection_mm=round(result["max_displacement_mm"], 6),
+        von_mises_max_MPa=result["bulk_vm_peak_MPa"],
+        material_sf_min=result["safety_factor"]["material_min"],
+        interface_sf_min=result["safety_factor"]["interface_min"],
+        combined_sf_min=result["safety_factor"]["combined_min"],
         reaction_N=[round(x, 6) for x in result["reaction_N"]],
         bond_peak=round(i["max_index"], 5) if i else None,
         bond_p99=round(i["area_p99_index"], 5) if i else None,
@@ -226,6 +230,10 @@ def command_for_codex(session, event):
                 "critical_xyz_mm",
                 "critical_tributary_mm2",
                 "deflection_mm",
+                "von_mises_max_MPa",
+                "material_sf_min",
+                "interface_sf_min",
+                "combined_sf_min",
                 "reaction_N",
                 "bond_peak",
                 "bond_p99",
@@ -238,7 +246,7 @@ def command_for_codex(session, event):
     msg = (
         "LayerFEA 작업이 종료되었습니다. 아래 계산 결과를 한 번만 한국어로 간단히 알려주세요. "
         "도구 호출, 재실행, 대기 없이 끝내세요. weld_width_fraction은 압출선 폭 중 접합된다고 가정한 비율입니다. bond_peak와 bond_p99는 가정한 강도 대비 "
-        "층간 지수의 최대와 면적 가중 99백분위입니다. 물리 시험 결과가 아닙니다. "
+        "층간 지수의 최대와 면적 가중 99백분위입니다. 최대 von Mises 응력(MPa)과 재료·층간·통합 최소 안전율도 알려주세요. 물리 시험 결과가 아닙니다. "
         + json.dumps(
             dict(job=str(uuid.UUID(event["job"])), ok=event["ok"], cases=reports), allow_nan=False
         )

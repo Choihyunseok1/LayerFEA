@@ -89,6 +89,10 @@ def run(job, root):
             max_opening_MPa=result["maxima"][3],
             max_shear_MPa=result["maxima"][4],
             deflection_mm=result["maxima"][1],
+            von_mises_max_MPa=result["maxima"][0],
+            material_sf_min=result["safety_factor"]["material_min"],
+            interface_sf_min=result["safety_factor"]["interface_min"],
+            combined_sf_min=result["safety_factor"]["combined_min"],
             critical_tributary_mm2=result["critical_tributary_mm2"],
             reaction_N=result["checks"][0]["reaction_N"],
         )

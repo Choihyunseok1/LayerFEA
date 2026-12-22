@@ -1,13 +1,16 @@
 """Stream stresses, interface opening and shear onto an indexed G-code path atlas."""
 
 from pathlib import Path
+
 import numpy as np
+
+from fem import Material, stiffness, strain_matrix, weighted
+from fineaxes import axes
 from finegrid import blocks
 from finesolve import load
-from fineaxes import axes
-from fem import Material, stiffness, strain_matrix, weighted
 from layerfea import atomic
 from modes import direction_peak
+from safety import margins
 
 
 def atlas(folder, out):
@@ -31,7 +34,13 @@ def atlas(folder, out):
         counts = roads["counts"]
     if len(counts) != nz or sum(counts) != len(segments):
         raise ValueError("Missing toolpaths")
-    np.savez(out / "surface.npz", address=address, table=table, segments=segments, counts=counts)
+    np.savez(
+        out / "surface.npz",
+        address=address,
+        table=table,
+        segments=segments,
+        counts=counts,
+    )
     desc = load(folder / "mg" / "description.json")
     grid.update(
         tiles=start,
@@ -75,7 +84,8 @@ def tensors(b, j, U, C, B):
     link = b["link"]
     good = link >= 0
     jump = np.stack(
-        [u[2 * j.start : 2 * j.stop : 2][good] - u[2 * link[good] + 1] for u in U], axis=2
+        [u[2 * j.start : 2 * j.stop : 2][good] - u[2 * link[good] + 1] for u in U],
+        axis=2,
     )
     v = np.stack([u[nodes].reshape(-1, 24) for u in U], axis=2)
     strain = B @ v
@@ -105,7 +115,12 @@ def worst_pattern(folder, case):
     best = -1
     for k, e, j, b in blocks(folder):
         vm, jump = tensors(b, j, U, C, B)
-        t = jump * np.array([m.kt / m.shear, m.kt / m.shear, m.kn / m.tensile])[None, :, None]
+        t = (
+            jump
+            * np.array([m.kt / m.shear, m.kt / m.shear, m.kn / m.tensile])[
+                None, :, None
+            ]
+        )
         for mode, values in [("bulk", vm / m.bulk), ("interface", t)]:
             if not len(values):
                 continue
@@ -117,7 +132,10 @@ def worst_pattern(folder, case):
                     vec = -vec
                 best, axis, kind = peak, vec, mode
     return dict(
-        index=best, coefficients=axis.tolist(), direction_xyz=(axis @ frame).tolist(), mode=kind
+        index=best,
+        coefficients=axis.tolist(),
+        direction_xyz=(axis @ frame).tolist(),
+        mode=kind,
     )
 
 
@@ -127,7 +145,10 @@ def export(folder, case, dest, mode="nominal", pattern=None):
     if mode not in ("nominal", "reverse", "weak"):
         raise ValueError(mode)
     grid, d, m, U, checks = inputs(folder, case, mode == "weak")
-    if load(dest.parent / "surface.json")["source"]["sha256"] != grid["source"]["sha256"]:
+    if (
+        load(dest.parent / "surface.json")["source"]["sha256"]
+        != grid["source"]["sha256"]
+    ):
         raise ValueError("Mismatched source")
     dest.mkdir(exist_ok=True, parents=True)
     f = np.array(d["bc"]["cases"][case])
@@ -219,6 +240,7 @@ def export(folder, case, dest, mode="nominal", pattern=None):
         peak_xyz_mm=loc.tolist(),
         maxima=maxima.tolist(),
         peak_index=float(index),
+        safety_factor=margins(maxima[0], m.bulk, maxima[2]),
         interface_area_p99=float(weighted(ratios, areas)) if j0 else 0,
         critical_tributary_mm2=peak_area,
         area_above_one_mm2=float(area_over),

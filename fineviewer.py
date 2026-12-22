@@ -1,12 +1,25 @@
 """Offline viewer for LayerFEA full-plate results."""
 
-from pathlib import Path
 import sys
-import numpy as np
+from pathlib import Path
+
 import moderngl
-from PySide6 import QtCore as C, QtWidgets as W, QtGui as G
+import numpy as np
+from PySide6 import QtCore as C
+from PySide6 import QtGui as G
+from PySide6 import QtWidgets as W
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+from desktop_ui import (
+    PanelComboBox,
+    PanelDecimal,
+    PanelSlider,
+    PanelSpin,
+    add_header,
+    create_app,
+)
 from roadview import Scene, camera
+from safety import display_factor, summary_text
 
 
 def catalog(path):
@@ -15,7 +28,9 @@ def catalog(path):
         path = path.parent
     if (path.parent / "surface.json").exists():
         path = path.parent
-    if (path / "surface.json").exists() and sum(1 for _ in path.parent.glob("*/surface.json")) > 1:
+    if (path / "surface.json").exists() and sum(
+        1 for _ in path.parent.glob("*/surface.json")
+    ) > 1:
         path = path.parent
     return [
         p
@@ -43,6 +58,7 @@ class View(QOpenGLWidget):
     def initializeGL(self):
         self.ctx = moderngl.create_context()
         self.scene = Scene(self.ctx, self.win.path())
+        self.scene.set_field(self.win.field.currentIndex())
         self.win.sync()
 
     def paintGL(self):
@@ -54,19 +70,32 @@ class View(QOpenGLWidget):
         self.pos = self.anchor = e.position()
 
     def mouseReleaseEvent(self, e):
-        if e.button() != C.Qt.LeftButton or (self.anchor - e.position()).manhattanLength() > 3:
+        if (
+            e.button() != C.Qt.LeftButton
+            or (self.anchor - e.position()).manhattanLength() > 3
+        ):
             return
         self.makeCurrent()
-        hit = self.scene.inspect(e.position().x(), e.position().y(), self.width(), self.height())
+        hit = self.scene.inspect(
+            e.position().x(), e.position().y(), self.width(), self.height()
+        )
         self.doneCurrent()
         if hit is None:
             self.win.sample.setText("압출선을 클릭하면 해당 위치의 값이 나옵니다.")
         else:
             x, y, layer, value = hit
-            v = "격자 밖" if value < 0 else "%.5g" % value
+            v = (
+                "격자 밖"
+                if value < 0
+                else display_factor(value)
+                if self.scene.field >= 7
+                else f"{value:.5g}"
+            )
             if self.scene.field == 6:
                 v = "압출 경로"
-            self.win.sample.setText(f"{layer}층    X {x:.2f}   Y {y:.2f} mm    |    {v}")
+            self.win.sample.setText(
+                f"{layer}층    X {x:.2f}   Y {y:.2f} mm    |    {v}"
+            )
         self.update()
 
     def mouseMoveEvent(self, e):
@@ -86,7 +115,9 @@ class View(QOpenGLWidget):
     def wheelEvent(self, e):
         s = self.scene
         before = s.span
-        s.span = np.clip(s.span * 1.19 ** (-e.angleDelta().y() / 120), 0.3, s.radius * 3.0)
+        s.span = np.clip(
+            s.span * 1.19 ** (-e.angleDelta().y() / 120), 0.3, s.radius * 3.0
+        )
         r, u, _ = camera(s.az, s.el)
         s.center += (
             (before - s.span)
@@ -133,29 +164,60 @@ class Window(W.QWidget):
             box.addWidget(t)
             return t
 
-        label("LayerFEA   /   3D", "header")
-        self.cases = W.QComboBox()
+        add_header(box, "LayerFEA   /   3D")
+        self.cases = PanelComboBox()
         self.cases.addItems([p.parent.name for p in self.files])
         if Path(source) in self.files:
             self.cases.setCurrentIndex(self.files.index(Path(source)))
         box.addWidget(self.cases)
         self.info = label("")
-        self.field = W.QComboBox()
+        self.metrics = label("")
+        self.metrics.setStyleSheet(
+            "background:#142c40;border-radius:6px;padding:9px;color:#a2f3e1;font-weight:bold"
+        )
+        row = W.QHBoxLayout()
+        row.addWidget(W.QLabel("하중 배율"))
+        self.mult = PanelDecimal()
+        self.mult.setRange(0.01, 100)
+        self.mult.setSingleStep(0.1)
+        self.mult.setValue(1.0)
+        self.mult.setSuffix(" ×")
+        self.mult.setKeyboardTracking(False)
+        self.mult.valueChanged.connect(self.sync)
+        row.addWidget(self.mult)
+        self.dial = PanelSlider(C.Qt.Horizontal)
+        self.dial.setRange(1, 300)
+        self.dial.setValue(100)
+        self.dial.valueChanged.connect(lambda v: self.mult.setValue(v / 100))
+        row.addWidget(self.dial, 1)
+        box.addLayout(row)
+        label(
+            "모든 하중의 크기를 비례 조절합니다. 위치는 저장된 정밀 해석 조건을 유지합니다."
+        )
+        self.field = PanelComboBox()
         self.field.addItems(
             [
                 "층간 · 재료 통합 지수",
                 "층간 파손 지수",
                 "층간 인장 응력  ·  MPa",
                 "층간 전단 응력  ·  MPa",
-                "재료 등가 응력  ·  MPa",
+                "von Mises 응력  ·  MPa",
                 "최대 변위  ·  mm",
                 "압출 경로만 보기",
+                "안전율  ·  재료",
+                "안전율  ·  재료와 층간 중 최솟값",
+                "안전율  ·  층간",
             ]
         )
+        self.field.setCurrentIndex(4)
         box.addWidget(self.field)
-        self.scale = W.QComboBox()
+        self.scale = PanelComboBox()
         self.scale.addItems(
-            ["저응력 확대  ·  로그 색상", "선형  ·  부품 최대값", "선형  ·  지수 기준 1.0"]
+            [
+                "저응력 확대  ·  로그 색상",
+                "선형  ·  부품 최대값",
+                "선형  ·  지수 기준 1.0",
+            ]
         )
         box.addWidget(self.scale)
         self.bar = label("")
@@ -163,6 +225,7 @@ class Window(W.QWidget):
         self.bar.setStyleSheet(
             "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #173885,stop:.2 #0e75c9,stop:.4 #0bc7bf,stop:.6 #d4e851,stop:.8 #ff911c,stop:1 #f71c29);border-radius:5px"
         )
+        self.normal_bar = self.bar.styleSheet()
         self.legend = label("")
         self.peak = label("", "peak")
         self.extra = label("")
@@ -182,8 +245,8 @@ class Window(W.QWidget):
         for i, name in enumerate(("시작층", "끝 층")):
             row = W.QHBoxLayout()
             row.addWidget(W.QLabel(name))
-            bar = W.QSlider(C.Qt.Horizontal)
-            spin = W.QSpinBox()
+            bar = PanelSlider(C.Qt.Horizontal)
+            spin = PanelSpin()
             bar.valueChanged.connect(spin.setValue)
             spin.valueChanged.connect(bar.setValue)
             spin.valueChanged.connect(lambda v, k=i: self.cut(k, v))
@@ -218,7 +281,11 @@ class Window(W.QWidget):
 
     def cap(self):
         s = self.view.scene
-        return 1.0 if self.scale.currentIndex() == 2 and s.field <= 1 else s.cap
+        return (
+            1.0
+            if self.scale.currentIndex() == 2 and s.field <= 1
+            else s.cap * s.multiplier
+        )
 
     def curve(self):
         return 100.0 if self.scale.currentIndex() == 0 else 0.0
@@ -268,21 +335,37 @@ class Window(W.QWidget):
             % (*s.size, format(g["segments"], ","))
         )
         h = s.report
+        scale = s.multiplier = self.mult.value()
+        with C.QSignalBlocker(self.dial):
+            self.dial.setValue(round(100 * scale))
+        vm, motion, index = np.array(h["maxima"][:3]) * scale
+        limit = g["material"]["bulk"]
+        self.metrics.setText(
+            summary_text(vm, limit, index, motion)
+            + f"\n재료 기준 {limit:g} MPa   ·   층간은 접합 지수의 역수"
+        )
         self.load.setText(
             "베드 XYZ 하중 (N)\n"
-            + "    ".join("(%+.2f, %+.2f, %+.2f)" % tuple(f) for f in h["loads_N"])
+            + "    ".join(
+                "(%+.2f, %+.2f, %+.2f)" % tuple(np.array(f) * scale)
+                for f in h["loads_N"]
+            )
         )
         self.sample.setText("압출선을 클릭하면 해당 위치의 값이 나옵니다.")
         self.extra.setText(
             f"층간 지수 면적 가중 99백분위   {h['interface_area_p99']:.4g}\n층간 기준 초과 면적   {h['area_above_one_mm2']:.5g} mm²\n최대점 담당 면적   {h['critical_tributary_mm2']:.5g} mm²"
         )
+        if scale != 1:
+            self.extra.setText(
+                f"선형 정적 하중 {scale:g}배   ·   층간 지수 면적 가중 99백분위 {scale * h['interface_area_p99']:.4g}"
+            )
         tint = s.field != 6
         self.bar.setVisible(tint)
         self.legend.setVisible(tint)
         self.hot.setEnabled(tint)
-        self.scale.setEnabled(tint)
+        self.scale.setEnabled(tint and s.field < 7)
         self.peak.setText(
-            ("최대 %.5g    |    XYZ  %.2f, %.2f, %.2f mm" % (s.cap, *s.peak))
+            ("최대 %.5g    |    XYZ  %.2f, %.2f, %.2f mm" % (s.cap * scale, *s.peak))
             if tint
             else "압출 경로 원형 확인"
         )
@@ -290,6 +373,22 @@ class Window(W.QWidget):
         if self.curve():
             ticks = np.expm1(ticks * np.log1p(self.curve())) / self.curve()
         self.legend.setText("     ".join(f"{v:.3g}" for v in ticks * self.cap()))
+        self.hot.setText("최소 안전율 위치" if s.field >= 7 else "최대점 확대")
+        if s.field >= 7:
+            self.bar.setStyleSheet(
+                "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #fa2b2e,stop:.33 #ffc229,stop:.67 #24dbb0,stop:1 #1c5ede);border-radius:5px"
+            )
+            self.legend.setText(
+                "0                     1                    2                    3 이상"
+            )
+            minimum = display_factor(1 / (s.cap * scale) if s.cap else None)
+            self.peak.setText(
+                f"최소 안전율 {minimum}    ·    XYZ  "
+                + ", ".join(f"{x:.2f}" for x in s.peak)
+                + " mm"
+            )
+        else:
+            self.bar.setStyleSheet(self.normal_bar)
         self.slice.setText(
             "%d – %d층     Z  %.2f – %.2f mm"
             % (s.first, s.last, (s.first - 1) * s.size[2], s.last * s.size[2])
@@ -311,7 +410,7 @@ class Window(W.QWidget):
 
 
 if __name__ == "__main__":
-    app = W.QApplication(sys.argv)
+    app = create_app()
     if len(sys.argv) < 2:
         sys.exit("Specify a result folder or result.json")
     win = Window(sys.argv[1])

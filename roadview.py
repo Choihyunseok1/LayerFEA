@@ -1,9 +1,10 @@
 """Render the deposited moves as analytic elliptical sweeps, with per-fragment FE lookup."""
 
-from pathlib import Path
 import json
-import numpy as np
+from pathlib import Path
+
 import moderngl as gl
+import numpy as np
 
 VERT = """#version 330
 in vec4 endpoints;
@@ -46,7 +47,7 @@ in vec3 rayPoint;
 uniform vec3 eyeR,eyeU,eyeD,center;
 uniform vec2 gridOrigin,stepXY;
 uniform ivec2 dims;
-uniform float rangeZ,cap,curve;
+uniform float rangeZ,cap,curve,loadScale;
 uniform int paint;
 uniform isampler2D offsets;
 uniform sampler2D scalar;
@@ -97,6 +98,7 @@ void main(){
   int k=tid*64+(cell.y%8)*8+cell.x%8;
   h=texelFetch(scalar,ivec2(k%4096,k/4096),0).r;
  }
+ if(h>=0.)h*=loadScale;
  if(paint==2){color=vec4(point.xy,float(layer+1),h);return;}
  vec3 base=vec3(.44,.51,.59);
  if(paint==0 && h>=0.){
@@ -104,6 +106,12 @@ void main(){
    base=palette(curve>0.?log(1.+r*curve)/log(1.+curve):r);
  }
  if(paint==1)base=vec3(.19,.65,.86);
+ if(paint==3 && h>=0.){
+   float sf=h>0.?min(3.,1./h):3.;
+   vec3 red=vec3(.98,.17,.18), amber=vec3(1.,.76,.16);
+   vec3 green=vec3(.14,.86,.69), blue=vec3(.11,.37,.87);
+   base=sf<1.?mix(red,amber,pow(sf,3.)):sf<2.?mix(amber,green,sf-1.):mix(green,blue,sf-2.);
+ }
  float light=.70+.29*max(dot(normal,normalize(.64*eyeU-.43*eyeR+eyeD)),0.);
  color=vec4(base*light+.035*pow(max(0.,dot(normal,eyeD)),10.),1.);
 }
@@ -125,6 +133,7 @@ class Scene:
     def __init__(self, ctx, path):
         self.ctx = ctx
         self.program = ctx.program(vertex_shader=VERT, fragment_shader=FRAG)
+        self.multiplier = 1.0
         self.geometry = None
         self.resources = []
         self.set_case(path)
@@ -153,7 +162,9 @@ class Scene:
                 self.program, [(self.vbo, "4f 3f /i", "endpoints", "bead")]
             )
             self.ind = self.ctx.texture(table.shape[::-1], 1, table, dtype="i4")
-            self.tex = self.ctx.texture((4096, (g["tiles"] * 64 + 4095) // 4096), 1, dtype="f4")
+            self.tex = self.ctx.texture(
+                (4096, (g["tiles"] * 64 + 4095) // 4096), 1, dtype="f4"
+            )
             self.tex.filter = self.ind.filter = (gl.NEAREST, gl.NEAREST)
             self.resources = [self.vao, self.vbo, self.ind, self.tex]
             self.size = np.asarray(g["size"])
@@ -182,9 +193,15 @@ class Scene:
     def set_field(self, field):
         self.field = field
         m = self.g["material"]
-        if field == 0:
+        if field in (0, 8):
             values = np.maximum(self.data[2], self.data[0] / m["bulk"])
             j = 2 if self.data[2].max() >= self.data[0].max() / m["bulk"] else 0
+        elif field == 7:
+            j = 0
+            values = self.data[0] / m["bulk"]
+        elif field == 9:
+            j = 2
+            values = self.data[j]
         elif field == 6:
             self.cap = 1.0
             self.peak = self.origin + self.lengths * 0.5
@@ -202,7 +219,8 @@ class Scene:
         self.center = self.peak.copy()
         self.span = min(self.radius, 14.0)
         self.last = max(
-            1, min(int(self.shape[2]), int(np.ceil(self.peak[2] / self.size[2] - 1.0e-6)))
+            1,
+            min(int(self.shape[2]), int(np.ceil(self.peak[2] / self.size[2] - 1.0e-6))),
         )
         self.first = max(1, self.last - 25)
         self.el = 52.0
@@ -214,12 +232,17 @@ class Scene:
         fb = self.ctx.simple_framebuffer((1, 1), components=4, dtype="f4")
         try:
             self.span = span / height
-            self.center = center + self.span * ((x - width * 0.5) * r + (height * 0.5 - y) * u)
+            self.center = center + self.span * (
+                (x - width * 0.5) * r + (height * 0.5 - y) * u
+            )
             self.render(fb, pick=True)
             hit = np.frombuffer(fb.read(components=4, dtype="f4"), dtype=np.float32)
             if hit[2] < 0.5:
                 return None
-            return float(hit[0]), float(hit[1]), int(hit[2]), float(hit[3])
+            value = float(hit[3])
+            if self.field >= 7 and value >= 0:
+                value = 1 / value if value else np.inf
+            return float(hit[0]), float(hit[1]), int(hit[2]), value
         finally:
             self.span, self.center = span, center
             fb.release()
@@ -245,10 +268,11 @@ class Scene:
             dz=float(self.size[2]),
             dims=tuple(map(int, self.shape[:2])),
             curve=curve,
-            cap=self.cap if cap is None else cap,
+            cap=self.cap * self.multiplier if cap is None else cap,
+            loadScale=self.multiplier,
             offsets=0,
             scalar=1,
-            paint=2 if pick else int(self.field == 6),
+            paint=2 if pick else 3 if self.field >= 7 else int(self.field == 6),
         )
         for key, v in uniforms.items():
             self.program[key].value = v

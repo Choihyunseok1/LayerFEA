@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>LayerFEA</title>
+  <defs>
+    <linearGradient id="case" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#123859"/><stop offset=".54" stop-color="#071e38"/><stop offset="1" stop-color="#040d21"/>
+    </linearGradient>
+    <linearGradient id="base">
+      <stop stop-color="#42c8ff"/><stop offset=".48" stop-color="#2182fd"/>
+      <stop offset=".52" stop-color="#205fe9"/><stop offset="1" stop-color="#584eff"/>
+    </linearGradient>
+    <linearGradient id="middle">
+      <stop stop-color="#73ffed"/><stop offset=".48" stop-color="#28e0e5"/>
+      <stop offset=".52" stop-color="#13bfea"/><stop offset="1" stop-color="#0c94ff"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#168dfd"/><stop offset=".5" stop-color="#1dc8c3"/>
+      <stop offset=".7" stop-color="#fbab31"/><stop offset="1" stop-color="#d91b53"/>
+    </linearGradient>
+    <linearGradient id="field" x1="0" y1="0.7" x2="1" y2="0.3">
+      <stop stop-color="#1587ff"/><stop offset=".22" stop-color="#20dcf2"/>
+      <stop offset=".42" stop-color="#39f6d2"/><stop offset=".57" stop-color="#c1fd79"/>
+      <stop offset=".69" stop-color="#ffe44a"/><stop offset=".8" stop-color="#ff9425"/>
+      <stop offset=".93" stop-color="#ff4b36"/><stop offset="1" stop-color="#ff275c"/>
+    </linearGradient>
+    <linearGradient id="bore" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#071933"/><stop offset=".65" stop-color="#13385c"/><stop offset="1" stop-color="#139cc2"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="252" height="252" rx="56" fill="url(#case)" stroke="#06172b" stroke-width="3"/>
+  <path d="M28 160 Q20 165 30 171 L117 218 Q128 224 139 218 L226 171 Q236 165 228 160 L208 149 L138 187 Q128 192 118 187 L48 149Z" fill="url(#base)" transform="translate(0 7)"/>
+  <path d="M28 160 Q20 165 30 171 L117 218 Q128 224 139 218 L226 171 Q236 165 228 160 L208 149 L138 187 Q128 192 118 187 L48 149Z" fill="url(#middle)" transform="translate(0 -30)"/>
+  <g transform="translate(0 -4)">
+    <path d="M25 88 V96 Q25 102 33 106 L117 151 Q128 157 139 151 L223 106 Q231 102 231 96 V88Z" fill="url(#edge)"/>
+    <path d="M33 80 117 35 Q128 29 139 35 L223 80 Q239 88 223 96 L139 141 Q128 147 117 141 L33 96 Q17 88 33 80Z" fill="url(#field)"/>
+    <g fill="none" stroke="#fff" stroke-width="2.3" stroke-opacity=".58">
+      <path d="M78 56 Q90 66 77 80 T80 121 M105 42 C122 58 80 76 99 104 Q109 117 107 136"/>
+      <path d="M145 38 C134 57 178 62 168 88 Q161 105 167 126 M174 54 C166 65 203 76 193 97 Q190 102 192 112"/>
+    </g>
+    <ellipse cx="128" cy="88" rx="33" ry="18.5" fill="url(#bore)"/>
+    <ellipse cx="128" cy="91.8" rx="30.5" ry="14.6" fill="#061933"/>
+  </g>
+</svg>

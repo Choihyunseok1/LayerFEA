@@ -6,6 +6,9 @@ import sys
 import uuid
 from pathlib import Path
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "4")
+
 import numpy as np
 import vtk
 from PySide6 import QtCore as C
@@ -13,16 +16,23 @@ from PySide6 import QtWidgets as Q
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
+from desktop_ui import PanelComboBox, PanelSlider, PanelSpin, add_header, create_app
+from load_panel import LoadPanel
+from safety import bond_demand, display_factor, factor, margins
+
 HERE = Path(__file__).resolve().parent
 FIELDS = [
     "층간 파손 지수",
     "층간 인장 응력  ·  MPa",
     "층간 전단 응력  ·  MPa",
-    "재료 등가 응력  ·  MPa",
+    "von Mises 응력  ·  MPa",
     "변위  ·  mm",
     "압출선 점유율",
     "고정면과 하중면",
     "층간 · 재료 통합 지수",
+    "안전율  ·  재료",
+    "안전율  ·  재료와 층간 중 최솟값",
+    "안전율  ·  층간",
 ]
 UNITS = [
     "Bond index",
@@ -33,13 +43,22 @@ UNITS = [
     "Fill",
     "Boundary",
     "Peak index",
+    "SF / Material",
+    "SF / Combined",
+    "SF / Bond",
 ]
 SIDES = ["X-", "X+", "Y-", "Y+", "Z-", "Z+"]
 
 
 def scalar(m, k):
-    if k == 7:
-        return np.maximum(scalar(m, 0), m["bulk_ratio"])
+    if k in (7, 8, 9, 10):
+        if k == 8:
+            return factor(m["bulk_ratio"])
+        bond = bond_demand(m)
+        if k == 10:
+            return factor(bond)
+        both = np.maximum(bond, m["bulk_ratio"])
+        return factor(both) if k == 9 else both
     if k < 3:
         source = [m["ratio"], np.maximum(m["normal"], 0), m["shear"]][k]
         v = np.zeros(len(m["p"]))
@@ -70,13 +89,17 @@ def surface(m, k, cut, scale):
         owners = np.r_[owners, np.flatnonzero(cap)]
         quads = np.vstack((quads, m["t"][cap, 4:]))
         values = np.r_[values, np.zeros(cap.sum()) if k == 6 else data[cap]]
+    if k >= 8:
+        values = np.minimum(values, 3.0)
     poly = vtk.vtkPolyData()
     pts = vtk.vtkPoints()
     pts.SetData(numpy_to_vtk(np.ascontiguousarray(points), deep=True))
     poly.SetPoints(pts)
     cells = vtk.vtkCellArray()
     cells.SetData(
-        numpy_to_vtkIdTypeArray(np.arange(len(quads) + 1, dtype=np.int64) * 4, deep=True),
+        numpy_to_vtkIdTypeArray(
+            np.arange(len(quads) + 1, dtype=np.int64) * 4, deep=True
+        ),
         numpy_to_vtkIdTypeArray(quads.ravel().astype(np.int64), deep=True),
     )
     poly.SetPolys(cells)
@@ -88,7 +111,7 @@ def surface(m, k, cut, scale):
 
 
 def combo(items, start=0):
-    widget = Q.QComboBox()
+    widget = PanelComboBox()
     widget.addItems(items)
     widget.setCurrentIndex(start)
     return widget
@@ -103,31 +126,77 @@ class Window(Q.QMainWindow):
         host = Q.QWidget()
         row = Q.QHBoxLayout(host)
         self.setCentralWidget(host)
-        form = Q.QWidget()
-        bar = Q.QVBoxLayout(form)
-        scroll = Q.QScrollArea()
-        scroll.setWidget(form)
-        scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(360)
-        row.addWidget(scroll)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        sidebar = Q.QWidget()
+        sidebar.setFixedWidth(384)
+        row.addWidget(sidebar)
+        nav = Q.QVBoxLayout(sidebar)
+        nav.setContentsMargins(14, 14, 14, 12)
+        nav.setSpacing(10)
         self.setStyleSheet("""
-        QWidget {background:#101a29; color:#dfebf2; font: 10pt 'Malgun Gothic'}
-        QLineEdit,QSpinBox,QComboBox,QPushButton {border:1px solid #344c60; padding:5px; background:#1b2c40; border-radius:4px}
-        QPushButton:hover {background:#235071} QPushButton:disabled {color:#688298}
-        QLabel#header {font:bold 19pt 'Segoe UI';color:#63e5ca}
-        QPushButton#run {background:#15b399;color:#071e25;font-weight:bold}
-        QGroupBox {padding-top:17px;margin-top:7px;border:1px solid #30495d}
-        QGroupBox::title {subcontrol-origin:margin;left:9px;color:#73dece}
+            QWidget {background:#101c2b;color:#dce7f2;font:10pt 'Malgun Gothic'}
+            QLabel#header {font:bold 18pt 'Segoe UI';color:#f2f7ff}
+            QLabel#subtle {color:#9ab0c6;font-size:9pt}
+            QLabel#section {color:#83ecdc;font-weight:bold;margin-top:6px}
+            QLabel#tip {background:#14283b;color:#acc5da;padding:10px;border-radius:6px}
+            QFrame#metrics {background:#102336;border-radius:7px}
+            QFrame#metrics QLabel {background:transparent}
+            QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QPushButton {
+                border:1px solid #304660;padding:6px;background:#192d43;border-radius:5px}
+            QComboBox QAbstractItemView {selection-background-color:#23516c;padding:4px}
+            QPushButton:hover,QComboBox:hover {background:#244762}
+            QPushButton:disabled,QComboBox:disabled {color:#7790a7}
+            QPushButton#action {color:#8df5df;border:1px solid #288a89;font-weight:bold}
+            QPushButton#action:checked,QPushButton#run,QPushButton#primary {
+                background:#53e2c7;color:#06282e;font-weight:bold;border:none;padding:9px}
+            QTabWidget::pane,QScrollArea {border:none}
+            QTabBar::tab {border-bottom:2px solid #263950;color:#9eb4c9;padding:9px 20px}
+            QTabBar::tab:selected {color:#63e5ca;border-color:#63e5ca;font-weight:bold}
+            QScrollBar:vertical {background:#101c2b;width:10px}
+            QScrollBar::handle:vertical {background:#38546c;border-radius:4px;min-height:36px}
+            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0}
+            QGroupBox {padding-top:18px;margin-top:10px;border:1px solid #30495d}
+            QGroupBox::title {subcontrol-origin:margin;left:8px;color:#73dece}
+            QSlider::groove:horizontal {background:#34536b;height:5px;border-radius:2px}
+            QSlider::handle:horizontal {background:#58dfca;width:14px;margin:-5px 0;border-radius:7px}
         """)
-        title = Q.QLabel("LayerFEA")
-        title.setObjectName("header")
-        bar.addWidget(title)
-        self.status = Q.QLabel("Bambu Studio에서 내보낸 슬라이스 또는 저장된 해석 결과를 여세요.")
+        add_header(nav, "LayerFEA")
+        self.tabs = Q.QTabWidget()
+
+        def page(name):
+            form = Q.QWidget()
+            content = Q.QVBoxLayout(form)
+            content.setContentsMargins(1, 8, 9, 6)
+            content.setSpacing(8)
+            scroll = Q.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(form)
+            self.tabs.addTab(scroll, name)
+            return content
+
+        bar = page("해석 결과")
+        settings = page("새 해석")
+
+        def section(text):
+            label = Q.QLabel(text)
+            label.setObjectName("section")
+            bar.addWidget(label)
+
+        self.status = Q.QLabel(
+            "Bambu Studio에서 내보낸 슬라이스 또는 저장된 해석 결과를 여세요."
+        )
         self.status.setWordWrap(True)
-        bar.addWidget(self.status)
+        self.status.setObjectName("subtle")
+        nav.addWidget(self.status)
         btn = Q.QPushButton("저장한 결과 열기  ·  result.json")
         btn.clicked.connect(self.open_result)
-        bar.addWidget(btn)
+        btn.setObjectName("primary")
+        nav.addWidget(btn)
+        nav.addWidget(self.tabs, 1)
+        self.vtk = QVTKRenderWindowInteractor(host)
+        self.model_actor = None
+        self.loader = LoadPanel(self)
         self.catalog = combo([])
         self.catalog.activated.connect(self.select_result)
         self.catalog.setVisible(False)
@@ -135,7 +204,20 @@ class Window(Q.QMainWindow):
         self.mode = combo(["사용 하중", "반대 방향", "가장 약한 방향 · 같은 힘"])
         self.mode.setEnabled(False)
         self.mode.currentIndexChanged.connect(self.change_case)
+        section("하중 조건")
         bar.addWidget(self.mode)
+        bar.addWidget(self.loader)
+        section("3D 분포")
+        self.field = combo(FIELDS, 3)
+        bar.addWidget(self.field)
+        self.scale_note = Q.QLabel()
+        self.scale_note.setWordWrap(True)
+        self.scale_note.setObjectName("subtle")
+        bar.addWidget(self.scale_note)
+        self.peak_button = Q.QPushButton("현재 분포의 취약 위치 보기")
+        self.peak_button.clicked.connect(self.find_peak)
+        bar.addWidget(self.peak_button)
+        section("결과 상세")
         self.info = Q.QLabel("")
         self.info.setWordWrap(True)
         self.info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
@@ -144,24 +226,24 @@ class Window(Q.QMainWindow):
         self.picktext.setWordWrap(True)
         self.picktext.setStyleSheet("color:#75e8d3")
         bar.addWidget(self.picktext)
-        self.field = combo(FIELDS, 7)
-        bar.addWidget(self.field)
+        section("단면과 변형")
         options = Q.QFormLayout()
         bar.addLayout(options)
-        self.cut = Q.QSpinBox()
+        self.cut = PanelSpin()
         self.cut.setRange(1, 1)
         options.addRow("마지막 표시 층", self.cut)
         self.scale = combo(["0", "1", "5", "10", "25", "50"])
         options.addRow("변형 배율", self.scale)
         jump = Q.QPushButton("최대 지수 층에서 자르기")
         jump.clicked.connect(self.critical)
+        self.jump = jump
         bar.addWidget(jump)
-        self.focus = Q.QCheckBox("최대 층간 지수 위치 표시")
+        self.focus = Q.QCheckBox("현재 분포의 극값 위치 표시")
         self.focus.setChecked(True)
         bar.addWidget(self.focus)
         self.field.currentIndexChanged.connect(self.draw)
         self.scale.currentIndexChanged.connect(self.draw)
-        self.slider = Q.QSlider(C.Qt.Horizontal)
+        self.slider = PanelSlider(C.Qt.Horizontal)
         self.slider.setTracking(False)
         self.slider.valueChanged.connect(self.cut.setValue)
         self.cut.valueChanged.connect(self.slider.setValue)
@@ -183,13 +265,13 @@ class Window(Q.QMainWindow):
         text.setWordWrap(True)
         bar.addWidget(text)
         panel = Q.QGroupBox("새 해석  /  베드 좌표 mm")
-        bar.addWidget(panel)
+        settings.addWidget(panel)
         layout = Q.QFormLayout(panel)
         file = Q.QPushButton("슬라이스 선택")
         file.clicked.connect(self.pick)
         self.file = Q.QLineEdit()
         layout.addRow(file, self.file)
-        self.plate = Q.QSpinBox()
+        self.plate = PanelSpin()
         self.plate.setRange(1, 999)
         layout.addRow("플레이트", self.plate)
         self.obj = Q.QLineEdit()
@@ -265,10 +347,73 @@ class Window(Q.QMainWindow):
         self.run = Q.QPushButton("해석 실행")
         self.run.setObjectName("run")
         self.run.clicked.connect(self.solve)
-        bar.addWidget(self.run)
+        settings.addWidget(self.run)
         bar.addStretch()
-        self.vtk = QVTKRenderWindowInteractor(host)
-        row.addWidget(self.vtk, 1)
+        panel = Q.QWidget()
+        panel.setStyleSheet("QWidget#stage {background:#0b1623}")
+        panel.setObjectName("stage")
+        row.addWidget(panel, 1)
+        stage = Q.QVBoxLayout(panel)
+        stage.setContentsMargins(12, 12, 12, 10)
+        self.stats = []
+        stats = Q.QHBoxLayout()
+        for name in (
+            "von Mises 최대",
+            "재료 최소 안전율",
+            "층간 최소 안전율",
+            "최대 변위",
+        ):
+            card = Q.QFrame()
+            card.setObjectName("metrics")
+            col = Q.QVBoxLayout(card)
+            label = Q.QLabel(name)
+            label.setObjectName("subtle")
+            col.addWidget(label)
+            value = Q.QLabel("—")
+            col.addWidget(value)
+            self.stats.append(value)
+            stats.addWidget(card, 1)
+        stage.addLayout(stats)
+        self.summary = Q.QLabel(
+            "정적 구조 해석  ·  하중을 바꿔 응력과 변형을 비교하세요."
+        )
+        self.summary.setObjectName("tip")
+        self.summary.setWordWrap(True)
+        stage.addWidget(self.summary)
+        self.stage = Q.QStackedWidget()
+        start = Q.QWidget()
+        welcome = Q.QVBoxLayout(start)
+        welcome.addStretch()
+        heading = Q.QLabel("어디에 힘을 가할까요?")
+        heading.setAlignment(C.Qt.AlignCenter)
+        heading.setObjectName("header")
+        welcome.addWidget(heading)
+        sub = Q.QLabel(
+            "해석 결과를 열면 모델 표면에서 힘을 옮길 수 있습니다.\n슬라이스 파일만 있다면 새 해석부터 시작하세요."
+        )
+        sub.setAlignment(C.Qt.AlignCenter)
+        sub.setObjectName("subtle")
+        welcome.addWidget(sub)
+        welcome.addSpacing(18)
+        for text, fn in (
+            ("예제로 힘 이동 체험", self.example),
+            ("결과 열기", self.open_result),
+            ("G-code · 3MF 새 해석", self.new_case),
+        ):
+            action = Q.QPushButton(text)
+            action.setFixedWidth(255)
+            action.clicked.connect(fn)
+            welcome.addWidget(action, 0, C.Qt.AlignHCenter)
+        welcome.addStretch()
+        self.stage.addWidget(start)
+        self.stage.addWidget(self.vtk)
+        stage.addWidget(self.stage, 1)
+        self.tip = Q.QLabel(
+            "드래그로 회전     ·     휠로 확대     ·     우클릭으로 지점 값 확인"
+        )
+        self.tip.setObjectName("subtle")
+        stage.addWidget(self.tip)
+        self.tabs.setCurrentIndex(1)
         self.ren = vtk.vtkRenderer()
         self.ren.SetBackground(0.045, 0.085, 0.135)
         self.vtk.GetRenderWindow().AddRenderer(self.ren)
@@ -283,7 +428,47 @@ class Window(Q.QMainWindow):
         self.vtk.GetRenderWindow().GetInteractor().AddObserver(
             "RightButtonPressEvent", self.inspect, 1.0
         )
-        self.model_actor = None
+
+    def example(self):
+        if self.job and self.job.state() != C.QProcess.NotRunning:
+            return
+        import tempfile
+
+        self.example_dir = tempfile.TemporaryDirectory(prefix="layerfea-example-")
+        self.file.setText(str(HERE / "coupon.gcode"))
+        self.out = Path(self.example_dir.name) / "example"
+        self.launch(
+            [
+                str(HERE / "layerfea.py"),
+                "solve",
+                self.file.text(),
+                "--fix",
+                "X-",
+                "--load",
+                "X+",
+                "--force",
+                "0",
+                "0",
+                "-0.5",
+                "--pitch",
+                "0.2",
+                "--sub",
+                "6",
+                "--bounds",
+                "0",
+                "0",
+                "0",
+                "4",
+                "2",
+                "0.6",
+                "-o",
+                str(self.out),
+            ]
+        )
+
+    def new_case(self):
+        self.tabs.setCurrentIndex(1)
+        self.pick()
 
     def pick(self):
         src = Q.QFileDialog.getOpenFileName(
@@ -293,7 +478,9 @@ class Window(Q.QMainWindow):
             self.file.setText(src)
 
     def open_result(self):
-        path = Q.QFileDialog.getOpenFileName(self, "LayerFEA", "", "result.json (result.json)")[0]
+        path = Q.QFileDialog.getOpenFileName(
+            self, "LayerFEA", "", "result.json (result.json)"
+        )[0]
         if path:
             self.read(Path(path))
 
@@ -307,12 +494,17 @@ class Window(Q.QMainWindow):
         ix = self.mode.currentIndex()
         prefix = ["", "reverse_", "weak_"][ix]
         base = self.base
-        rep = base if ix == 0 else (base["reverse"] if ix == 1 else base["weak_direction"]["case"])
+        rep = (
+            base
+            if ix == 0
+            else (base["reverse"] if ix == 1 else base["weak_direction"]["case"])
+        )
         self.report = rep
         self.m = self.raw.copy()
         if prefix:
             for k in ("u", "vm", "ratio", "normal", "shear", "bulk_ratio"):
                 self.m[k] = self.raw[prefix + k]
+            self.m.pop("stress", None)
         m = self.m
         forces = np.array(rep.get("patch_forces_N", [rep["force_N"]]))
         force = forces[np.linalg.norm(forces, axis=1).argmax()]
@@ -331,11 +523,15 @@ class Window(Q.QMainWindow):
             )
         if ix == 0 and base.get("snap"):
             snap = base["snap"]
-            info.append(f"해제 {snap['travel_mm']:.2f} mm   ·   누름 {snap['press_N']:.2f} N")
+            info.append(
+                f"해제 {snap['travel_mm']:.2f} mm   ·   누름 {snap['press_N']:.2f} N"
+            )
             info.append(f"최대 주인장 변형률   {snap['peak_tensile_strain_pct']:.3f}%")
         if i:
             if "over_limit_area_mm2" in i:
-                info.append(f"기준 이상 접합 면적 합   {i['over_limit_area_mm2']:.4g} mm²")
+                info.append(
+                    f"기준 이상 접합 면적 합   {i['over_limit_area_mm2']:.4g} mm²"
+                )
             if i.get("near_constraints"):
                 info.append("⚠ 고정면 또는 하중면에 인접한 최대값")
             if i.get("very_small_sample"):
@@ -405,15 +601,21 @@ class Window(Q.QMainWindow):
         e = int(self.poly.GetCellData().GetArray("element").GetTuple1(i))
         m = self.m
         pos = m["p"][m["t"][e]].mean(0)
+        bond = scalar(m, 0)[e]
+        mat = m["bulk_ratio"][e]
         self.picktext.setText(
-            f"{m['layer'][e]}층    XYZ  %.2f  %.2f  %.2f mm\n층간 %.3f  ·  재료 %.3f MPa  ·  점유 %.0f%%"
-            % (*pos, scalar(m, 0)[e], m["vm"][e], m["frac"][e].sum() * 100)
+            f"{m['layer'][e]}층    XYZ  {pos[0]:.2f}  {pos[1]:.2f}  {pos[2]:.2f} mm\n"
+            f"von Mises   {m['vm'][e]:.4g} MPa   ·   점유율 {m['frac'][e].sum() * 100:.0f}%\n"
+            f"안전율   재료 {display_factor(factor(mat))}   ·   층간 {display_factor(factor(bond))}\n"
+            f"통합 안전율   {display_factor(factor(max(mat, bond)))}"
         )
 
     def read(self, path):
         try:
             if path.is_dir():
-                path = next(iter(sorted(path.glob("*/result.json"))), path / "result.json")
+                path = next(
+                    iter(sorted(path.glob("*/result.json"))), path / "result.json"
+                )
             if (path.parent / "surface_fields.npy").exists():
                 from fineviewer import Window as RoadWindow
 
@@ -431,6 +633,7 @@ class Window(Q.QMainWindow):
             report = json.loads(path.read_text(encoding="utf8"))
             with np.load(path.with_name("fields.npz"), allow_pickle=False) as data:
                 m = dict(data)
+            self.loader.reset()
             self.raw = m
             self.base = report
             self.mode.blockSignals(True)
@@ -455,7 +658,9 @@ class Window(Q.QMainWindow):
             self.patch.setText(" ".join(map(str, opt.get("patch") or [])))
             self.bounds.setText(" ".join(map(str, opt.get("bounds") or [])))
             forces = np.asarray(report.get("patch_forces_N", [report["force_N"]]))
-            self.force.setText(" ".join(map(str, forces[np.linalg.norm(forces, axis=1).argmax()])))
+            self.force.setText(
+                " ".join(map(str, forces[np.linalg.norm(forces, axis=1).argmax()]))
+            )
             self.file.clear()
             self.plate.setValue(int(report["source"]["plate"]))
             self.obj.setText(str(report["source"].get("object_id") or ""))
@@ -470,6 +675,8 @@ class Window(Q.QMainWindow):
             self.slider.blockSignals(True)
             self.slider.setRange(self.cut.minimum(), self.cut.maximum())
             self.slider.blockSignals(False)
+            self.tabs.setCurrentIndex(0)
+            self.stage.setCurrentIndex(1)
             self.change_case()
             self.fit()
         except Exception as exc:
@@ -518,13 +725,22 @@ class Window(Q.QMainWindow):
         loads = [dict(side=side, box=patch)]
         if self.opposite.text().strip():
             if not patch:
-                raise ValueError("비틀림은 하중 범위와 반대 하중 범위를 모두 입력하세요.")
+                raise ValueError(
+                    "비틀림은 하중 범위와 반대 하중 범위를 모두 입력하세요."
+                )
             loads.append(dict(side=side, box=numbers(self.opposite, 6)))
             forces.append([-v for v in forces[0]])
         props = {
-            k: float(w.text()) for k, w in self.props.items() if k not in ("sub", "pitch", "neck")
+            k: float(w.text())
+            for k, w in self.props.items()
+            if k not in ("sub", "pitch", "neck")
         }
-        spec = dict(fix=[dict(box=fixture)], loads=loads, cases=dict(load=forces), material=props)
+        spec = dict(
+            fix=[dict(box=fixture)],
+            loads=loads,
+            cases=dict(load=forces),
+            material=props,
+        )
         self.settings = C.QTemporaryFile(self)
         if not self.settings.open():
             raise OSError(self.settings.errorString())
@@ -593,6 +809,11 @@ class Window(Q.QMainWindow):
             except (ValueError, OSError) as exc:
                 Q.QMessageBox.warning(self, "정밀 해석", str(exc))
                 return
+        self.launch(args)
+
+    def launch(self, args):
+        if self.job and self.job.state() != C.QProcess.NotRunning:
+            return
         self.job = C.QProcess(self)
         self.job.finished.connect(self.done)
         self.job.errorOccurred.connect(self.problem)
@@ -616,11 +837,88 @@ class Window(Q.QMainWindow):
                 self.job.readAllStandardError()
             ).decode("utf8", "replace")
             self.status.setText("해석 실패")
-            Q.QMessageBox.warning(self, "해석 실패", text or "입력한 범위와 단위를 확인하세요.")
+            Q.QMessageBox.warning(
+                self, "해석 실패", text or "입력한 범위와 단위를 확인하세요."
+            )
         else:
             self.read(
-                self.out if (self.out / "surface.json").exists() else self.out / "result.json"
+                self.out
+                if (self.out / "surface.json").exists()
+                else self.out / "result.json"
             )
+
+    def find_peak(self):
+        if self.m is None:
+            return
+        m = self.m
+        k = self.field.currentIndex()
+        demand = scalar(m, k)
+        i = int(np.argmin(demand) if k >= 8 else np.argmax(demand))
+        xyz = m["p"][m["t"][i]].mean(0)
+        z = int(m["layer"][i])
+        if not self.loader.active:
+            self.cut.setValue(z)
+        cam = self.ren.GetActiveCamera()
+        cam.SetFocalPoint(*xyz)
+        cam.SetPosition(*(xyz + [0, 0, 100]))
+        cam.SetViewUp(0, 1, 0)
+        cam.ParallelProjectionOn()
+        cam.SetParallelScale(
+            max(
+                5 * max(m["size"]),
+                min(12, np.linalg.norm(np.ptp(m["p"], axis=0)) * 0.35),
+            )
+        )
+        self.picktext.setText(
+            f"{z}층   ·   XYZ  %.2f  %.2f  %.2f mm\n" % tuple(xyz)
+            + f"{self.field.currentText()}   {display_factor(demand[i])}"
+        )
+        self.draw()
+
+    def update_metrics(self):
+        m = self.m
+        vm = float(m["vm"].max())
+        limit = self.base["material"]["bulk"]
+        bond = float(m["ratio"].max(initial=0))
+        sf = margins(vm, limit, bond)
+        bulk = sf["material_min"]
+        layers = sf["interface_min"]
+        peak = sf["combined_min"]
+        motion = np.linalg.norm(m["u"], axis=1).max()
+        items = [
+            f"{vm:.4g} MPa",
+            display_factor(bulk),
+            display_factor(layers) if len(m["ratio"]) else "—",
+            f"{motion:.4g} mm",
+        ]
+        for label, val, margin in zip(self.stats, items, (None, bulk, layers, None)):
+            color = (
+                "#ff8872"
+                if margin is not None and margin < 1
+                else "#76eed7"
+                if margin is not None
+                else "#edf5ff"
+            )
+            label.setStyleSheet(f"font:bold 13pt 'Segoe UI';color:{color}")
+            label.setText(val)
+        kind = "층간" if sf["governing"] == "interface" else "재료"
+        verdict = "기준 초과" if peak is not None and peak < 1 else "기준 이내"
+        self.summary.setText(
+            f"통합 최소 안전율   {display_factor(peak)}    ·    {kind} {verdict}    ·    재료 기준 {limit:g} MPa    ·    선형 정적 해석"
+        )
+        k = self.field.currentIndex()
+        self.scale_note.setText(
+            "빨강 1 미만   ·   노랑 1   ·   초록 2   ·   파랑 3 이상\n재료는 기준 강도 ÷ von Mises 응력, 층간은 접합 지수의 역수입니다."
+            if k >= 8
+            else "청록은 고정면, 주황은 하중면입니다."
+            if k == 6
+            else "파랑에서 빨강으로 갈수록 값이 큽니다. 우클릭하면 수치가 표시됩니다."
+        )
+        self.autoscale.setEnabled(k in (0, 7))
+        self.peak_button.setEnabled(k not in (5, 6))
+        self.peak_button.setText(
+            "최소 안전율 위치 보기" if k >= 8 else "최대값 위치 보기"
+        )
 
     def critical(self):
         if self.m is not None and self.spots:
@@ -641,33 +939,47 @@ class Window(Q.QMainWindow):
         m = self.m
         k = self.field.currentIndex()
         scale = float(self.scale.currentText())
+        self.update_metrics()
         poly = surface(m, k, self.cut.value(), scale)
         self.ren.RemoveAllViewProps()
         lut = vtk.vtkColorTransferFunction()
         hi = max(poly.GetScalarRange()[1], 1e-8)
         if k == 6:
-            for i, col in enumerate([(0.49, 0.57, 0.65), (0.08, 0.93, 0.77), (1.0, 0.48, 0.16)]):
+            for i, col in enumerate(
+                [(0.49, 0.57, 0.65), (0.08, 0.93, 0.77), (1.0, 0.48, 0.16)]
+            ):
                 lut.AddRGBPoint(i, *col)
         else:
             if k == 5 or (k in [0, 7] and not self.autoscale.isChecked()):
                 hi = 1.0
-            for fraction, col in [
-                (0, (0.1, 0.27, 0.56)),
-                (0.2, (0.04, 0.68, 0.78)),
-                (0.5, (0.45, 0.87, 0.66)),
-                (0.75, (1.0, 0.83, 0.34)),
-                (1, (1.0, 0.22, 0.16)),
-            ]:
+            if k >= 8:
+                hi = 3.0
+                stops = [
+                    (0, (0.95, 0.11, 0.14)),
+                    (0.29, (1, 0.28, 0.12)),
+                    (1 / 3, (1, 0.76, 0.16)),
+                    (2 / 3, (0.14, 0.86, 0.69)),
+                    (1, (0.11, 0.37, 0.87)),
+                ]
+            else:
+                stops = [
+                    (0, (0.1, 0.27, 0.56)),
+                    (0.2, (0.04, 0.68, 0.78)),
+                    (0.5, (0.45, 0.87, 0.66)),
+                    (0.75, (1, 0.83, 0.34)),
+                    (1, (1, 0.22, 0.16)),
+                ]
+            for fraction, col in stops:
                 lut.AddRGBPoint(fraction * hi, *col)
             legend = vtk.vtkScalarBarActor()
             legend.SetLookupTable(lut)
             legend.SetTitle(UNITS[k])
-            legend.SetPosition(0.82, 0.15)
+            legend.SetPosition(0.83, 0.16)
             legend.SetWidth(0.16)
             legend.SetHeight(0.65)
-            legend.SetNumberOfLabels(6)
+            legend.SetNumberOfLabels(4 if k >= 8 else 6)
             legend.SetLabelFormat("%.3g")
-            self.ren.AddActor2D(legend)
+            self.ren.AddViewProp(legend)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(poly)
         mapper.SetLookupTable(lut)
@@ -690,8 +1002,13 @@ class Window(Q.QMainWindow):
             mag = np.linalg.norm(force)
             if not mag or not mask.any():
                 continue
-            start = m["p"][m["q"][mask]].mean(axis=(0, 1))
-            if start[2] > m["p"][m["t"][m["layer"] <= self.cut.value(), 4], 2].max() + 1e-5:
+            start = np.asarray(
+                self.report.get("location", m["p"][m["q"][mask]].mean(axis=(0, 1)))
+            )
+            if (
+                start[2]
+                > m["p"][m["t"][m["layer"] <= self.cut.value(), 4], 2].max() + 1e-5
+            ):
                 continue
             direction = np.array(force) / mag
             length = 0.17 * np.linalg.norm(np.ptp(m["p"], axis=0))
@@ -700,7 +1017,9 @@ class Window(Q.QMainWindow):
             trans.Translate(*(start - direction * length))
             angle = np.degrees(np.arccos(np.clip(direction[0], -1, 1)))
             axis = np.cross([1.0, 0, 0], direction)
-            trans.RotateWXYZ(angle, *(axis if np.linalg.norm(axis) > 1e-9 else [0, 0, 1]))
+            trans.RotateWXYZ(
+                angle, *(axis if np.linalg.norm(axis) > 1e-9 else [0, 0, 1])
+            )
             trans.Scale(length, length, length)
             mapper = vtk.vtkPolyDataMapper()
             mapper.SetInputConnection(arrow.GetOutputPort())
@@ -710,15 +1029,22 @@ class Window(Q.QMainWindow):
             pointer.GetProperty().SetColor(1.0, 0.79, 0.25)
             pointer.PickableOff()
             self.ren.AddActor(pointer)
-        if self.focus.isChecked() and len(m["ratio"]):
-            node = m["bond"][self.spots[max(0, self.hotspots.currentIndex())], 0]
-            if m["p"][node, 2] <= m["p"][m["t"][m["layer"] <= self.cut.value(), 4], 2].max() + 1e-6:
+        if self.focus.isChecked() and k not in (5, 6):
+            values = scalar(m, k)
+            ix = int(np.argmin(values) if k >= 8 else np.argmax(values))
+            pos = (m["p"][m["t"][ix]] + scale * m["u"][m["t"][ix]]).mean(axis=0)
+            if k == 0 and self.spots:
+                node = m["bond"][self.spots[max(0, self.hotspots.currentIndex())], 0]
                 pos = m["p"][node] + scale * m["u"][node]
+            if (
+                pos[2]
+                <= m["p"][m["t"][m["layer"] <= self.cut.value(), 4], 2].max() + 1e-6
+            ):
                 src = vtk.vtkSphereSource()
                 src.SetCenter(*pos)
                 src.SetRadius(
                     min(
-                        max(0.35, np.linalg.norm(np.ptp(m["p"], axis=0)) * 0.017),
+                        max(0.08, np.linalg.norm(np.ptp(m["p"], axis=0)) * 0.014),
                         max(1.0, max(m["size"]) * 0.7),
                     )
                 )
@@ -729,6 +1055,45 @@ class Window(Q.QMainWindow):
                 dot.GetProperty().SetColor(1, 0.1, 0.53)
                 dot.GetProperty().SetRepresentationToWireframe()
                 self.ren.AddActor(dot)
+        if k != 6:
+            for mask, color in (
+                (m["fixed"], (0.14, 0.96, 0.9)),
+                (m["loaded"], (1.0, 0.60, 0.12)),
+            ):
+                ids = np.flatnonzero(
+                    mask & (m["layer"][m["owner"]] <= self.cut.value())
+                )
+                if not len(ids):
+                    continue
+                # A thin outline keeps stress colors visible at the loaded and fixed faces.
+                subset = vtk.vtkPolyData()
+                subset.SetPoints(poly.GetPoints())
+                cells = vtk.vtkCellArray()
+                cells.SetData(
+                    numpy_to_vtkIdTypeArray(
+                        np.arange(len(ids) + 1, dtype=np.int64) * 4, deep=True
+                    ),
+                    numpy_to_vtkIdTypeArray(
+                        m["q"][ids].astype(np.int64).ravel(), deep=True
+                    ),
+                )
+                subset.SetPolys(cells)
+                edges = vtk.vtkFeatureEdges()
+                edges.SetInputData(subset)
+                edges.FeatureEdgesOff()
+                edges.NonManifoldEdgesOff()
+                edges.ManifoldEdgesOff()
+                edges.BoundaryEdgesOn()
+                edge_map = vtk.vtkPolyDataMapper()
+                edge_map.SetInputConnection(edges.GetOutputPort())
+                edge_map.ScalarVisibilityOff()
+                edge_actor = vtk.vtkActor()
+                edge_actor.SetMapper(edge_map)
+                edge_actor.GetProperty().SetColor(*color)
+                edge_actor.GetProperty().SetLineWidth(2)
+                edge_actor.GetProperty().LightingOff()
+                edge_actor.PickableOff()
+                self.ren.AddActor(edge_actor)
         self.ren.ResetCameraClippingRange()
         self.vtk.GetRenderWindow().Render()
 
@@ -737,17 +1102,19 @@ class Window(Q.QMainWindow):
             event.ignore()
             self.status.setText("해석이 끝난 후 닫을 수 있습니다.")
             return
+        self.loader.shutdown()
         self.vtk.Finalize()
         super().closeEvent(event)
 
 
 if __name__ == "__main__":
-    app = Q.QApplication(sys.argv)
+    app = create_app()
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     if path and (
         (path.is_file() and (path.parent / "surface_fields.npy").exists())
         or (
-            path.is_dir() and ((path / "surface.json").exists() or any(path.glob("*/surface.json")))
+            path.is_dir()
+            and ((path / "surface.json").exists() or any(path.glob("*/surface.json")))
         )
     ):
         from fineviewer import Window as RoadWindow

@@ -6,3 +6,4 @@ nvidia-cuda-nvrtc-cu12>=12.6
 nvidia-cublas-cu12>=12.6
 nvidia-cusparse-cu12>=12.5
 nvidia-nvjitlink-cu12>=12.6
+nvidia-cudss-cu12==0.7.1.6; sys_platform == "win32"
