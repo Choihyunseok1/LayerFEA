@@ -16,9 +16,17 @@ from PySide6 import QtWidgets as Q
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
-from desktop_ui import PanelComboBox, PanelSlider, PanelSpin, add_header, create_app
+from desktop_ui import (
+    HeatScale,
+    PanelComboBox,
+    PanelSlider,
+    PanelSpin,
+    ResultStrip,
+    add_header,
+    create_app,
+)
 from load_panel import LoadPanel
-from safety import bond_demand, display_factor, factor, margins
+from safety import bond_demand, display_factor, factor
 
 HERE = Path(__file__).resolve().parent
 FIELDS = [
@@ -121,7 +129,7 @@ class Window(Q.QMainWindow):
     def __init__(self):
         super().__init__()
         self.m = self.report = self.job = None
-        self.resize(1280, 855)
+        self.resize(1380, 890)
         self.setWindowTitle("LayerFEA    ·    적층 출력물 해석")
         host = Q.QWidget()
         row = Q.QHBoxLayout(host)
@@ -129,19 +137,21 @@ class Window(Q.QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         sidebar = Q.QWidget()
-        sidebar.setFixedWidth(384)
+        sidebar.setFixedWidth(362)
         row.addWidget(sidebar)
         nav = Q.QVBoxLayout(sidebar)
         nav.setContentsMargins(14, 14, 14, 12)
         nav.setSpacing(10)
         self.setStyleSheet("""
-            QWidget {background:#101c2b;color:#dce7f2;font:10pt 'Malgun Gothic'}
+            QWidget {background:#101c2b;color:#e8f2fa;font:10.5pt 'Malgun Gothic'}
             QLabel#header {font:bold 18pt 'Segoe UI';color:#f2f7ff}
-            QLabel#subtle {color:#9ab0c6;font-size:9pt}
-            QLabel#section {color:#83ecdc;font-weight:bold;margin-top:6px}
+            QLabel#subtle {color:#b4cada;font-size:10pt}
+            QLabel#section {color:#83ecdc;font:bold 11pt 'Malgun Gothic';margin-top:5px}
             QLabel#tip {background:#14283b;color:#acc5da;padding:10px;border-radius:6px}
-            QFrame#metrics {background:#102336;border-radius:7px}
-            QFrame#metrics QLabel {background:transparent}
+            QToolTip {background:#edf8ff;color:#122438;border:1px solid #92a9ba;padding:4px}
+            QLabel#readout {color:#c1f6ef;background:#142e3d;border-radius:6px;padding:8px}
+            QPushButton#action {min-height:24px}
+            QComboBox {min-height:21px}
             QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QPushButton {
                 border:1px solid #304660;padding:6px;background:#192d43;border-radius:5px}
             QComboBox QAbstractItemView {selection-background-color:#23516c;padding:4px}
@@ -189,7 +199,7 @@ class Window(Q.QMainWindow):
         self.status.setWordWrap(True)
         self.status.setObjectName("subtle")
         nav.addWidget(self.status)
-        btn = Q.QPushButton("저장한 결과 열기  ·  result.json")
+        btn = Q.QPushButton("해석 결과 열기")
         btn.clicked.connect(self.open_result)
         btn.setObjectName("primary")
         nav.addWidget(btn)
@@ -207,25 +217,25 @@ class Window(Q.QMainWindow):
         section("하중 조건")
         bar.addWidget(self.mode)
         bar.addWidget(self.loader)
-        section("3D 분포")
+        section("표시할 값")
         self.field = combo(FIELDS, 3)
+        self.field.setSizeAdjustPolicy(
+            Q.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
         bar.addWidget(self.field)
         self.scale_note = Q.QLabel()
         self.scale_note.setWordWrap(True)
         self.scale_note.setObjectName("subtle")
         bar.addWidget(self.scale_note)
-        self.peak_button = Q.QPushButton("현재 분포의 취약 위치 보기")
-        self.peak_button.clicked.connect(self.find_peak)
-        bar.addWidget(self.peak_button)
-        section("결과 상세")
+        section("선택 지점")
+        self.picktext = Q.QLabel("모델을 우클릭해 수치를 확인하세요.")
+        self.picktext.setWordWrap(True)
+        self.picktext.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        self.picktext.setObjectName("readout")
+        bar.addWidget(self.picktext)
         self.info = Q.QLabel("")
         self.info.setWordWrap(True)
         self.info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
-        bar.addWidget(self.info)
-        self.picktext = Q.QLabel("3D 모델의 관심 부위를 우클릭하세요.")
-        self.picktext.setWordWrap(True)
-        self.picktext.setStyleSheet("color:#75e8d3")
-        bar.addWidget(self.picktext)
         section("단면과 변형")
         options = Q.QFormLayout()
         bar.addLayout(options)
@@ -256,9 +266,8 @@ class Window(Q.QMainWindow):
         self.autoscale.toggled.connect(self.draw)
         bar.addWidget(self.autoscale)
         self.focus.toggled.connect(self.draw)
-        fit = Q.QPushButton("3D 보기 초기화")
-        fit.clicked.connect(self.fit)
-        bar.addWidget(fit)
+        section("하중과 접합 상세")
+        bar.addWidget(self.info)
         text = Q.QLabel(
             "층간 지수는 요소에 닿는 접합점의 최대값입니다. 1 이상은 입력한 강도 기준 초과입니다."
         )
@@ -267,6 +276,8 @@ class Window(Q.QMainWindow):
         panel = Q.QGroupBox("새 해석  /  베드 좌표 mm")
         settings.addWidget(panel)
         layout = Q.QFormLayout(panel)
+        layout.setRowWrapPolicy(Q.QFormLayout.WrapLongRows)
+        layout.setFieldGrowthPolicy(Q.QFormLayout.AllNonFixedFieldsGrow)
         file = Q.QPushButton("슬라이스 선택")
         file.clicked.connect(self.pick)
         self.file = Q.QLineEdit()
@@ -355,42 +366,29 @@ class Window(Q.QMainWindow):
         row.addWidget(panel, 1)
         stage = Q.QVBoxLayout(panel)
         stage.setContentsMargins(12, 12, 12, 10)
-        self.stats = []
-        stats = Q.QHBoxLayout()
-        for name in (
-            "von Mises 최대",
-            "재료 최소 안전율",
-            "층간 최소 안전율",
-            "최대 변위",
-        ):
-            card = Q.QFrame()
-            card.setObjectName("metrics")
-            col = Q.QVBoxLayout(card)
-            label = Q.QLabel(name)
-            label.setObjectName("subtle")
-            col.addWidget(label)
-            value = Q.QLabel("—")
-            col.addWidget(value)
-            self.stats.append(value)
-            stats.addWidget(card, 1)
-        stage.addLayout(stats)
-        self.summary = Q.QLabel(
-            "정적 구조 해석  ·  하중을 바꿔 응력과 변형을 비교하세요."
-        )
-        self.summary.setObjectName("tip")
-        self.summary.setWordWrap(True)
-        stage.addWidget(self.summary)
+        self.strip = ResultStrip((3, 8, 10, 4))
+        self.strip.selected.connect(self.field.setCurrentIndex)
+        self.stats = self.strip.stats
+        self.summary = self.strip.summary
+        self.peak_button = self.strip.peak
+        self.peak_button.clicked.connect(self.find_peak)
+        self.strip.home.clicked.connect(self.full_view)
+        self.strip.hide()
+        stage.addWidget(self.strip)
         self.stage = Q.QStackedWidget()
         start = Q.QWidget()
         welcome = Q.QVBoxLayout(start)
         welcome.addStretch()
-        heading = Q.QLabel("어디에 힘을 가할까요?")
+        logo = Q.QLabel()
+        logo.setPixmap(Q.QApplication.windowIcon().pixmap(88, 88))
+        logo.setAlignment(C.Qt.AlignCenter)
+        welcome.addWidget(logo)
+        welcome.addSpacing(16)
+        heading = Q.QLabel("적층 출력물의 응력과 안전율")
         heading.setAlignment(C.Qt.AlignCenter)
         heading.setObjectName("header")
         welcome.addWidget(heading)
-        sub = Q.QLabel(
-            "해석 결과를 열면 모델 표면에서 힘을 옮길 수 있습니다.\n슬라이스 파일만 있다면 새 해석부터 시작하세요."
-        )
+        sub = Q.QLabel("3D 모델에서 힘을 옮기고 가장 약한 지점을 찾으세요.")
         sub.setAlignment(C.Qt.AlignCenter)
         sub.setObjectName("subtle")
         welcome.addWidget(sub)
@@ -401,21 +399,30 @@ class Window(Q.QMainWindow):
             ("G-code · 3MF 새 해석", self.new_case),
         ):
             action = Q.QPushButton(text)
-            action.setFixedWidth(255)
+            action.setFixedSize(276, 42)
+            if fn == self.example:
+                action.setObjectName("primary")
             action.clicked.connect(fn)
             welcome.addWidget(action, 0, C.Qt.AlignHCenter)
         welcome.addStretch()
         self.stage.addWidget(start)
         self.stage.addWidget(self.vtk)
         stage.addWidget(self.stage, 1)
+        self.ramp = HeatScale()
+        self.ramp.hide()
+        stage.addWidget(self.ramp)
         self.tip = Q.QLabel(
             "드래그로 회전     ·     휠로 확대     ·     우클릭으로 지점 값 확인"
         )
         self.tip.setObjectName("subtle")
+        self.tip.hide()
+        self.tip.setWordWrap(True)
         stage.addWidget(self.tip)
         self.tabs.setCurrentIndex(1)
         self.ren = vtk.vtkRenderer()
-        self.ren.SetBackground(0.045, 0.085, 0.135)
+        self.ren.SetBackground(0.04, 0.075, 0.12)
+        self.ren.SetBackground2(0.095, 0.158, 0.222)
+        self.ren.GradientBackgroundOn()
         self.vtk.GetRenderWindow().AddRenderer(self.ren)
         self.vtk.SetInteractorStyle(vtk.vtkInteractorStyleTrackballCamera())
         self.vtk.Initialize()
@@ -640,6 +647,10 @@ class Window(Q.QMainWindow):
             self.mode.setCurrentIndex(0)
             self.mode.blockSignals(False)
             self.mode.setEnabled("weak_direction" in report and "weak_ratio" in m)
+            self.mode.setVisible(self.mode.isEnabled())
+            self.strip.show()
+            self.tip.show()
+            self.setWindowTitle("LayerFEA   /   " + path.parent.name)
             self.status.setText(
                 f"{report['source'].get('printer_model', 'Bambu Studio')}    /    {report['layers']}개 층   ·   {report['elements']:,}요소"
             )
@@ -880,49 +891,31 @@ class Window(Q.QMainWindow):
         vm = float(m["vm"].max())
         limit = self.base["material"]["bulk"]
         bond = float(m["ratio"].max(initial=0))
-        sf = margins(vm, limit, bond)
-        bulk = sf["material_min"]
-        layers = sf["interface_min"]
-        peak = sf["combined_min"]
         motion = np.linalg.norm(m["u"], axis=1).max()
-        items = [
-            f"{vm:.4g} MPa",
-            display_factor(bulk),
-            display_factor(layers) if len(m["ratio"]) else "—",
-            f"{motion:.4g} mm",
-        ]
-        for label, val, margin in zip(self.stats, items, (None, bulk, layers, None)):
-            color = (
-                "#ff8872"
-                if margin is not None and margin < 1
-                else "#76eed7"
-                if margin is not None
-                else "#edf5ff"
-            )
-            label.setStyleSheet(f"font:bold 13pt 'Segoe UI';color:{color}")
-            label.setText(val)
-        kind = "층간" if sf["governing"] == "interface" else "재료"
-        verdict = "기준 초과" if peak is not None and peak < 1 else "기준 이내"
-        self.summary.setText(
-            f"통합 최소 안전율   {display_factor(peak)}    ·    {kind} {verdict}    ·    재료 기준 {limit:g} MPa    ·    선형 정적 해석"
+        self.strip.refresh(
+            self.field.currentIndex(), vm, limit, bond, motion, bool(len(m["ratio"]))
         )
         k = self.field.currentIndex()
         self.scale_note.setText(
-            "빨강 1 미만   ·   노랑 1   ·   초록 2   ·   파랑 3 이상\n재료는 기준 강도 ÷ von Mises 응력, 층간은 접합 지수의 역수입니다."
+            f"재료 기준 {limit:g} MPa   ·   안전율 1 미만은 기준 초과"
             if k >= 8
             else "청록은 고정면, 주황은 하중면입니다."
             if k == 6
-            else "파랑에서 빨강으로 갈수록 값이 큽니다. 우클릭하면 수치가 표시됩니다."
+            else "청록 윤곽은 고정면, 주황 윤곽은 하중면입니다."
         )
         self.autoscale.setEnabled(k in (0, 7))
-        self.peak_button.setEnabled(k not in (5, 6))
-        self.peak_button.setText(
-            "최소 안전율 위치 보기" if k >= 8 else "최대값 위치 보기"
+        self.peak_button.setEnabled(
+            k not in (5, 6) and (bool(len(m["ratio"])) or k not in (0, 1, 2, 10))
         )
+        self.peak_button.setText("최소점 확대" if k >= 8 else "최대점 확대")
 
     def critical(self):
         if self.m is not None and self.spots:
             self.zoom_spot(0)
+
+    def full_view(self):
+        self.cut.setValue(self.cut.maximum())
+        self.fit()
 
     def fit(self):
         cam = self.ren.GetActiveCamera()
@@ -931,6 +924,23 @@ class Window(Q.QMainWindow):
         cam.SetViewUp(0, 0, 1)
         cam.ParallelProjectionOn()
         self.ren.ResetCamera()
+        if self.model_actor is not None:
+            direction = np.array(cam.GetDirectionOfProjection())
+            right = np.cross(direction, cam.GetViewUp())
+            right /= np.linalg.norm(right)
+            up = np.cross(right, direction)
+            extent = (
+                self.m["p"]
+                + float(self.scale.currentText()) * self.m["u"]
+                - cam.GetFocalPoint()
+            )
+            aspect = self.vtk.width() / max(1, self.vtk.height())
+            size = max(
+                np.max(abs(extent @ up)), np.max(abs(extent @ right)) / max(0.1, aspect)
+            )
+            if size > 0:
+                cam.SetParallelScale(size * 1.23)
+                self.ren.ResetCameraClippingRange()
         self.vtk.GetRenderWindow().Render()
 
     def draw(self, *_):
@@ -943,6 +953,7 @@ class Window(Q.QMainWindow):
         poly = surface(m, k, self.cut.value(), scale)
         self.ren.RemoveAllViewProps()
         lut = vtk.vtkColorTransferFunction()
+        self.ramp.setVisible(k != 6)
         hi = max(poly.GetScalarRange()[1], 1e-8)
         if k == 6:
             for i, col in enumerate(
@@ -971,15 +982,13 @@ class Window(Q.QMainWindow):
                 ]
             for fraction, col in stops:
                 lut.AddRGBPoint(fraction * hi, *col)
-            legend = vtk.vtkScalarBarActor()
-            legend.SetLookupTable(lut)
-            legend.SetTitle(UNITS[k])
-            legend.SetPosition(0.83, 0.16)
-            legend.SetWidth(0.16)
-            legend.SetHeight(0.65)
-            legend.SetNumberOfLabels(4 if k >= 8 else 6)
-            legend.SetLabelFormat("%.3g")
-            self.ren.AddViewProp(legend)
+            ticks = (
+                ["0", "1", "2", "3+"]
+                if k >= 8
+                else [f"{v:.3g}" for v in np.linspace(0, hi, 6)]
+            )
+            title = FIELDS[k] + ("    /    낮을수록 위험" if k >= 8 else "")
+            self.ramp.set_scale(title, stops, ticks)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(poly)
         mapper.SetLookupTable(lut)
@@ -987,8 +996,8 @@ class Window(Q.QMainWindow):
         mapper.SetScalarModeToUseCellData()
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
-        actor.GetProperty().SetAmbient(0.42)
-        actor.GetProperty().SetDiffuse(0.58)
+        actor.GetProperty().SetAmbient(0.64)
+        actor.GetProperty().SetDiffuse(0.36)
         self.ren.AddActor(actor)
         self.poly = poly
         self.model_actor = actor

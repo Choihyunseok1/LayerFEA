@@ -205,10 +205,25 @@ def unit_fields(m, fixed, patches, mat=Material(), engine="auto"):
     free = np.ones(n, bool)
     free[fixed_nodes] = False
     free = free.repeat(3)
-    K = assemble(m, mat)
     U = np.zeros_like(F)
-    U[free], backend = linear(K, F, free, engine)
-    R = K @ U + K.T @ U - K.diagonal()[:, None] * U - F
+    pcg = None
+    if engine == "auto":
+        from layer_pcg import BACKEND, quick_solver
+
+        pcg = quick_solver(m, mat, free)
+    if pcg is not None:
+        R = np.empty_like(F)
+        try:
+            for col in range(F.shape[1]):
+                U[:, col], R[:, col] = pcg.solve(F[:, col])
+            R -= F
+            backend = BACKEND
+        except (ArithmeticError, RuntimeError, MemoryError):
+            pcg = None
+    if pcg is None:
+        K = assemble(m, mat)
+        U[free], backend = linear(K, F, free, engine)
+        R = K @ U + K.T @ U - K.diagonal()[:, None] * U - F
     residual = np.linalg.norm(R[free], axis=0) / np.linalg.norm(F, axis=0)
     reaction = R[~free].reshape(-1, 3, F.shape[1]).sum(0)
     err = np.linalg.norm(reaction + np.tile(np.eye(3), len(patches)), axis=0)

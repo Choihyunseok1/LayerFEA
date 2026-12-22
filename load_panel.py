@@ -1,6 +1,8 @@
 """Interactive surface loading. All FE work runs outside the rendering thread."""
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from time import perf_counter
 
 import numpy as np
 import vtk
@@ -9,6 +11,11 @@ from PySide6 import QtWidgets as Q
 
 from desktop_ui import PanelComboBox, PanelDecimal, PanelSlider
 from livefea import MovingLoad
+
+
+def _release_unused(future):
+    if not future.cancelled() and future.exception() is None:
+        future.result().close()
 
 
 class Solver(C.QThread):
@@ -35,25 +42,56 @@ class Solver(C.QThread):
             self.cv.notify()
 
     def run(self):
-        engine = None
+        engine = upgrade = None
+        attempted = False
         try:
+            start = perf_counter()
             engine = MovingLoad(self.mesh, self.material)
-            self.ready.emit(engine.backend)
+            self.ready.emit(
+                f"{engine.backend}   ·   준비 {perf_counter() - start:.2f}초"
+            )
             while True:
                 with self.cv:
                     self.cv.wait_for(lambda: self.stopping or self.pending is not None)
                     if self.stopping:
                         return
                     req, self.pending = self.pending, None
+                if upgrade is not None and upgrade.done():
+                    if upgrade.exception() is None:
+                        direct = upgrade.result()
+                        direct.cache, engine.cache = engine.cache, direct.cache
+                        direct.last = engine.last
+                        engine.close()
+                        engine = direct
+                        self.ready.emit(engine.backend + "   ·   연속 계산")
+                    upgrade = None
                 seq, face, radius, force, final = req
                 try:
+                    started = perf_counter()
                     fields, summary = engine.solve(face, radius, force, final)
+                    summary["elapsed_ms"] = 1000 * (perf_counter() - started)
                     self.solved.emit((seq, fields, summary, final, None))
+                    # Pay for cuDSS only on repeated moves. PCG remains available
+                    # until the new solver has completed its own factorization.
+                    if (
+                        not attempted
+                        and not self.stopping
+                        and engine.pcg is not None
+                        and len(engine.cache) >= 2
+                    ):
+                        attempted = True
+                        pool = ThreadPoolExecutor(1)
+                        upgrade = pool.submit(
+                            MovingLoad, self.mesh, self.material, "direct_gpu"
+                        )
+                        pool.shutdown(wait=False)
                 except (ValueError, ArithmeticError, RuntimeError) as exc:
                     self.solved.emit((seq, None, None, final, str(exc)))
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
+            if upgrade is not None:
+                upgrade.add_done_callback(_release_unused)
             if engine is not None:
                 engine.close()
 
@@ -105,9 +143,16 @@ class LoadPanel(Q.QWidget):
         inner.addWidget(self.dial)
         self.hint = Q.QLabel()
         self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color:#84e5d1;font-weight:bold;padding:3px")
         inner.addWidget(self.hint)
         self.position = Q.QLabel()
         self.position.setWordWrap(True)
+        self.position.setStyleSheet(
+            "background:#12293b;color:#d9ebff;border-radius:5px;padding:8px"
+        )
+        self.mag.setMinimumWidth(138)
+        self.radius.setMinimumWidth(138)
+        self.axis.setSizeAdjustPolicy(Q.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         inner.addWidget(self.position)
         self.options.hide()
         layout.addWidget(self.options)
@@ -184,7 +229,7 @@ class LoadPanel(Q.QWidget):
         )
         if self.worker:
             return
-        self.hint.setText("강성 행렬 준비 중입니다. 지금 표면을 선택해도 됩니다.")
+        self.hint.setText("계산 준비 중   ·   지금 표면을 선택할 수 있습니다.")
         worker = self.worker = Solver(w.raw, w.base["material"], self)
         self.threads.add(worker)
         worker.ready.connect(self.ready)
@@ -202,9 +247,7 @@ class LoadPanel(Q.QWidget):
 
     def ready(self, backend):
         if self.sender() is self.worker:
-            self.hint.setText(
-                f"{backend}  ·  표면 위에서 왼쪽 버튼을 누른 채 드래그하세요. 놓으면 반력과 잔차를 검증합니다."
-            )
+            self.hint.setText(backend)
 
     def failure(self, message):
         if self.sender() is self.worker:
@@ -288,7 +331,7 @@ class LoadPanel(Q.QWidget):
         xyz = "  ".join(f"{v:.2f}" for v in summary["location"])
         label = "반력·잔차 확인" if final else "이동 중"
         self.position.setText(
-            f"{label}   ·   접촉 {summary['area']:.3g} mm²\nXYZ   {xyz} mm"
+            f"{label}   ·   {summary['elapsed_ms']:.0f} ms   ·   {summary['area']:.3g} mm²\nXYZ   {xyz} mm"
         )
         w.draw()
 

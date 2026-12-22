@@ -11,15 +11,17 @@ from PySide6 import QtWidgets as W
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from desktop_ui import (
+    HeatScale,
     PanelComboBox,
     PanelDecimal,
     PanelSlider,
     PanelSpin,
+    ResultStrip,
     add_header,
     create_app,
 )
 from roadview import Scene, camera
-from safety import display_factor, summary_text
+from safety import display_factor
 
 
 def catalog(path):
@@ -142,8 +144,8 @@ class Window(W.QWidget):
         self.setWindowTitle("LayerFEA  ·  G-code 3D")
         self.resize(1320, 850)
         self.setStyleSheet("""
-            QWidget{background:#0b1320;color:#e1eef9;font:10pt 'Malgun Gothic'}
-            QComboBox,QPushButton,QSpinBox{background:#1b3045;border:1px solid #304961;border-radius:5px;padding:6px}
+            QWidget{background:#0b1320;color:#e6f2ff;font:10.5pt 'Malgun Gothic'}
+            QComboBox,QPushButton,QSpinBox,QDoubleSpinBox{background:#1b3045;border:1px solid #304961;border-radius:5px;padding:6px}
             QPushButton:hover{background:#255375}
             QLabel#header{color:#60e4d6;font:bold 16pt 'Segoe UI'}
             QLabel#peak{color:#ffca74;font:bold 11pt 'Malgun Gothic'}
@@ -171,10 +173,11 @@ class Window(W.QWidget):
             self.cases.setCurrentIndex(self.files.index(Path(source)))
         box.addWidget(self.cases)
         self.info = label("")
-        self.metrics = label("")
-        self.metrics.setStyleSheet(
-            "background:#142c40;border-radius:6px;padding:9px;color:#a2f3e1;font-weight:bold"
-        )
+        self.strip = ResultStrip((4, 7, 9, 5))
+        self.strip.selected.connect(self.choose)
+        self.strip.hide()
+        self.ramp = HeatScale()
+        self.ramp.hide()
         row = W.QHBoxLayout()
         row.addWidget(W.QLabel("하중 배율"))
         self.mult = PanelDecimal()
@@ -220,24 +223,13 @@ class Window(W.QWidget):
             ]
         )
         box.addWidget(self.scale)
-        self.bar = label("")
-        self.bar.setFixedHeight(14)
-        self.bar.setStyleSheet(
-            "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #173885,stop:.2 #0e75c9,stop:.4 #0bc7bf,stop:.6 #d4e851,stop:.8 #ff911c,stop:1 #f71c29);border-radius:5px"
-        )
-        self.normal_bar = self.bar.styleSheet()
-        self.legend = label("")
         self.peak = label("", "peak")
         self.extra = label("")
         self.load = label("")
         self.sample = label("압출선을 클릭하면 해당 위치의 값이 나옵니다.")
         self.sample.setStyleSheet("color:#65ddd1")
-        row = W.QHBoxLayout()
-        self.home = W.QPushButton("전체 보기")
-        self.hot = W.QPushButton("최대점 확대")
-        row.addWidget(self.home)
-        row.addWidget(self.hot)
-        box.addLayout(row)
+        self.home = self.strip.home
+        self.hot = self.strip.peak
         self.home.clicked.connect(self.fit)
         self.hot.clicked.connect(self.focus)
         self.slice = label("")
@@ -271,7 +263,11 @@ class Window(W.QWidget):
         wrap.setFrameShape(W.QFrame.NoFrame)
         main.addWidget(wrap)
         self.view = View(self)
-        main.addWidget(self.view, 1)
+        stage = W.QVBoxLayout()
+        stage.addWidget(self.strip)
+        stage.addWidget(self.view, 1)
+        stage.addWidget(self.ramp)
+        main.addLayout(stage, 1)
         self.cases.activated.connect(self.select)
         self.field.activated.connect(self.change)
         self.scale.activated.connect(self.sync)
@@ -297,6 +293,11 @@ class Window(W.QWidget):
         v.scene.reset()
         v.doneCurrent()
         self.change()
+
+    def choose(self, i):
+        if i != self.field.currentIndex():
+            self.field.setCurrentIndex(i)
+            self.change()
 
     def change(self, *_):
         v = self.view
@@ -340,10 +341,8 @@ class Window(W.QWidget):
             self.dial.setValue(round(100 * scale))
         vm, motion, index = np.array(h["maxima"][:3]) * scale
         limit = g["material"]["bulk"]
-        self.metrics.setText(
-            summary_text(vm, limit, index, motion)
-            + f"\n재료 기준 {limit:g} MPa   ·   층간은 접합 지수의 역수"
-        )
+        self.strip.show()
+        self.strip.refresh(s.field, vm, limit, index, motion, g.get("bonds", 1) > 0)
         self.load.setText(
             "베드 XYZ 하중 (N)\n"
             + "    ".join(
@@ -360,8 +359,7 @@ class Window(W.QWidget):
                 f"선형 정적 하중 {scale:g}배   ·   층간 지수 면적 가중 99백분위 {scale * h['interface_area_p99']:.4g}"
             )
         tint = s.field != 6
-        self.bar.setVisible(tint)
-        self.legend.setVisible(tint)
+        self.ramp.setVisible(tint)
         self.hot.setEnabled(tint)
         self.scale.setEnabled(tint and s.field < 7)
         self.peak.setText(
@@ -372,23 +370,45 @@ class Window(W.QWidget):
         ticks = np.linspace(0.0, 1.0, 5)
         if self.curve():
             ticks = np.expm1(ticks * np.log1p(self.curve())) / self.curve()
-        self.legend.setText("     ".join(f"{v:.3g}" for v in ticks * self.cap()))
-        self.hot.setText("최소 안전율 위치" if s.field >= 7 else "최대점 확대")
+        self.hot.setText("최소점 확대" if s.field >= 7 else "최대점 확대")
         if s.field >= 7:
-            self.bar.setStyleSheet(
-                "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #fa2b2e,stop:.33 #ffc229,stop:.67 #24dbb0,stop:1 #1c5ede);border-radius:5px"
-            )
-            self.legend.setText(
-                "0                     1                    2                    3 이상"
+            stops = [
+                (0, (0.98, 0.17, 0.18)),
+                (0.2, (0.984, 0.297, 0.176)),
+                (1 / 3, (1, 0.76, 0.16)),
+                (2 / 3, (0.14, 0.86, 0.69)),
+                (1, (0.11, 0.37, 0.87)),
+            ]
+            self.ramp.set_scale(
+                self.field.currentText() + "    /    1 미만은 기준 초과",
+                stops,
+                ["0", "1", "2", "3+"],
             )
             minimum = display_factor(1 / (s.cap * scale) if s.cap else None)
             self.peak.setText(
-                f"최소 안전율 {minimum}    ·    XYZ  "
+                f"최소 안전율   {minimum}\nXYZ   "
                 + ", ".join(f"{x:.2f}" for x in s.peak)
                 + " mm"
             )
         else:
-            self.bar.setStyleSheet(self.normal_bar)
+            stops = list(
+                zip(
+                    np.linspace(0, 1, 6),
+                    [
+                        (0.09, 0.22, 0.52),
+                        (0.055, 0.46, 0.79),
+                        (0.045, 0.78, 0.75),
+                        (0.83, 0.91, 0.32),
+                        (1.0, 0.57, 0.11),
+                        (0.97, 0.11, 0.16),
+                    ],
+                )
+            )
+            self.ramp.set_scale(
+                self.field.currentText() + ("    /    로그" if self.curve() else ""),
+                stops,
+                [f"{v:.3g}" for v in ticks * self.cap()],
+            )
         self.slice.setText(
             "%d – %d층     Z  %.2f – %.2f mm"
             % (s.first, s.last, (s.first - 1) * s.size[2], s.last * s.size[2])

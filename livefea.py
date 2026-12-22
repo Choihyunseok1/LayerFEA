@@ -1,4 +1,4 @@
-"""Re-use a single constrained HEX8 factorization for moving surface tractions."""
+"""Reuse a layer-aware solver or a direct factorization for moving tractions."""
 
 from collections import OrderedDict
 
@@ -70,20 +70,33 @@ class MovingLoad:
         free = np.ones(len(mesh["p"]), bool)
         free[self.surface.fixture] = False
         self.free = free.repeat(3)
-        self.K = assemble(mesh, self.mat)
-        A = self.K[self.free][:, self.free].tocsr()
-        self.diag = self.K.diagonal()
-        self.device = None
-        self.pardiso = None
-        self.cuda = try_cuda(A, warm=True) if backend == "auto" else None
-        self.backend = "SciPy"
+        self.device = self.pardiso = self.cuda = self.pcg = None
         self.cache = OrderedDict()
         self.limit = max(1, min(16, 64 * 1024**2 // (8 * len(self.free))))
+        if backend == "auto":
+            from layer_pcg import BACKEND, quick_solver
+
+            self.pcg = quick_solver(mesh, self.mat, self.free)
+            if self.pcg is not None:
+                self.backend = BACKEND
+                return
+        self._direct(backend)
+
+    def _direct(self, backend):
+        self.K = assemble(self.m, self.mat)
+        A = self.K[self.free][:, self.free].tocsr()
+        self.diag = self.K.diagonal()
+        self.cuda = (
+            try_cuda(A, warm=True) if backend in ("auto", "direct_gpu") else None
+        )
+        if backend == "direct_gpu" and self.cuda is None:
+            raise RuntimeError("cuDSS unavailable")
+        self.backend = "SciPy"
         if self.cuda is not None:
             self.backend = "CUDA · cuDSS"
             self.solver = self.cuda.solve
             try:
-                self.device = DeviceRecovery(mesh, self.mat, self.plan, self.K)
+                self.device = DeviceRecovery(self.m, self.mat, self.plan, self.K)
             except (MemoryError, RuntimeError, ImportError, OSError):
                 # A machine with cuDSS but no compiler can still use CPU stress recovery.
                 self.device = None
@@ -116,7 +129,7 @@ class MovingLoad:
         if self.pardiso is not None:
             self.pardiso.free_memory(everything=True)
             self.pardiso = None
-        self.device = None
+        self.pcg = self.device = None
         self.cache.clear()
         self.last = None
         self.solver = None
@@ -134,9 +147,17 @@ class MovingLoad:
         key = (mask.tobytes(), tuple(direction))
         rhs = np.zeros((len(m["p"]), 3))
         np.add.at(rhs, m["q"][mask], weights[:, None, None] * direction / 4)
+        reaction = None
         if key not in self.cache:
-            unit = np.zeros(len(self.free))
-            unit[self.free] = self.solver(rhs.ravel()[self.free]).reshape(-1)
+            if self.pcg is not None:
+                try:
+                    unit, reaction = self.pcg.solve(rhs.ravel())
+                except (ArithmeticError, RuntimeError, MemoryError):
+                    self.pcg = None
+                    self._direct("auto")
+            if self.pcg is None:
+                unit = np.zeros(len(self.free))
+                unit[self.free] = self.solver(rhs.ravel()[self.free]).reshape(-1)
             if not np.isfinite(unit).all():
                 raise ArithmeticError("해가 유효하지 않습니다. 고정 조건을 확인하세요.")
             if len(self.cache) >= self.limit:
@@ -146,10 +167,12 @@ class MovingLoad:
         unit = self.cache[key]
         err = None
         changed = self.last is None or self.last[0] != key
-        reaction = values = None
+        values = None
         if self.device is not None and (changed or final):
             reaction, values = self.device.evaluate(unit, final, changed)
         if final:
+            if reaction is None and self.pcg is not None:
+                reaction = self.pcg.action(unit)
             if reaction is None:
                 K = self.K
                 reaction = K @ unit + K.T @ unit - self.diag * unit
@@ -183,6 +206,7 @@ class MovingLoad:
             load_masks=mask[None],
         )
         return fields, dict(
+            backend=self.backend,
             force_N=force.tolist(),
             location=weights @ surf.center[mask],
             area=area.sum(),

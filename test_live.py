@@ -5,6 +5,7 @@ import sys
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -91,6 +92,61 @@ class LiveResults(unittest.TestCase):
         self.assertIsNone(margins(0, 16, 0)["combined_min"])
         self.assertEqual(margins(16, 16, 2)["combined_min"], 0.5)
         self.assertEqual(margins(16, 16, 2)["governing"], "interface")
+
+    def test_rapid_solver_checks_mesh_before_launch(self):
+        from layer_pcg import levels
+
+        fixed = ~self.live.free[::3]
+        for altered in (
+            {"area": self.m["area"][:-1]},
+            {"frac": self.m["frac"][:, :-1]},
+            {"h": np.arange(len(self.m["t"]))},
+            {"bond": np.zeros_like(self.m["bond"])},
+        ):
+            with self.assertRaises(ValueError):
+                list(levels({**self.m, **altered}, self.mat, fixed))
+
+    def test_failed_iteration_retries_original_system(self):
+        with (
+            patch("layer_pcg.quick_solver") as fast,
+            patch("livefea.try_cuda", return_value=None),
+        ):
+            fast.return_value.solve.side_effect = ArithmeticError("no convergence")
+            engine = MovingLoad(self.m, asdict(self.mat))
+            self.addCleanup(engine.close)
+            actual, result = engine.solve(self.top, 0.6, [0, 0, -2])
+            expected, _ = self.live.solve(self.top, 0.6, [0, 0, -2])
+            fast.return_value.solve.assert_called_once()
+            self.assertIsNone(engine.pcg)
+            self.assertLess(result["error"], 1e-5)
+            for key in ("vm", "u", "ratio", "bulk_ratio"):
+                np.testing.assert_allclose(
+                    actual[key], expected[key], rtol=2e-6, atol=2e-8
+                )
+
+    @unittest.skipUnless(
+        os.environ.get("LAYERFEA_GPU_TEST") == "1" and sys.platform == "win32",
+        "Requires Windows CUDA and NVRTC",
+    )
+    def test_layer_pcg_operator_reactions_and_reversal(self):
+        from layer_pcg import PCG
+
+        free = self.live.free
+        pcg = PCG(self.m, self.mat, ~free[::3])
+        K = self.live.K
+        u = np.random.default_rng(82).normal(size=free.size)
+        exact = K @ u + K.T @ u - K.diagonal() * u
+        np.testing.assert_allclose(pcg.action(u), exact, rtol=1e-11, atol=1e-9)
+        for force in ([0, 0, 1], [1, -0.5, -2], [-1, 0.5, 2]):
+            b = np.zeros((len(self.m["p"]), 3))
+            np.add.at(b, self.m["q"][self.top], np.array(force) / 4)
+            disp, response = pcg.solve(b.ravel())
+            cpu = np.zeros_like(disp)
+            cpu[free] = self.live.solver(b.ravel()[free])
+            reaction = K @ cpu + K.T @ cpu - K.diagonal() * cpu
+            np.testing.assert_allclose(disp, cpu, rtol=2e-6, atol=2e-8)
+            np.testing.assert_allclose(response, reaction, rtol=2e-6, atol=2e-8)
+            np.testing.assert_array_equal(disp[~free], 0.0)
 
     @unittest.skipUnless(
         os.environ.get("LAYERFEA_GPU_TEST") == "1" and sys.platform == "win32",
