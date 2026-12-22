@@ -225,7 +225,7 @@ class System:
             buf.reshape(-1, 3)[j] += w[:, None] * cp.asarray(force)
         return np.linalg.norm(forces, axis=1).sum()
 
-    def solve(self, case, tol=1.0e-5, limit=50000, save_every=500, resume=False):
+    def solve(self, case, tol=1.0e-5, limit=50000, save_every=500, resume=False, progress=None):
         if not case.isidentifier() or not 0 < tol <= 1.0e-3:
             raise ValueError("Check case name or tolerance")
         cp = self.cp
@@ -266,15 +266,14 @@ class System:
                 elapsed_s=round(time.monotonic() - start, 2),
                 verified=verified,
             )
-            print(
-                case,
-                step,
-                "%.5g" % rel,
-                "%.1fs" % data["elapsed_s"],
-                "true" if verified else "rec",
-                flush=True,
-            )
-            atomic(base / "progress.json", data)
+            if progress is not None:
+                progress(data)
+            else:
+                print(
+                    case, step, "%.5g" % rel, "%.1fs" % data["elapsed_s"],
+                    "true" if verified else "rec", flush=True,
+                )
+                atomic(base / "progress.json", data)
             return data
 
         i = 0

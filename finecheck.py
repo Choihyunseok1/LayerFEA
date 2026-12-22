@@ -39,7 +39,7 @@ if __name__ == "__main__":
         atomic(Path(p) / "connectivity.json", r)
 
 
-def audit(folder, key, force):
+def audit(folder, key, force, *, geometry=None):
     """Reassemble the forces per layer with the CPU element matrix, independently of CUDA."""
     folder = Path(folder)
     mg = folder / "mg"
@@ -52,7 +52,8 @@ def audit(folder, key, force):
     ref = np.asarray(info["origin"]) + 0.5 * np.asarray(info["shape"]) * info["size"]
     K = solid_k(info["size"], stiffness(mat)) / info["sub"] ** 2
     u = np.load(folder / key / "solution.npy", mmap_mode="r")
-    fixed = np.load(mg / "0/fixed.npy", mmap_mode="r").reshape(-1)
+    source = geometry if geometry is not None else folder
+    fixed = np.load(source / "mg/0/fixed.npy", mmap_mode="r").reshape(-1)
     patches = [
         (np.load(mg / f"patch{i}.npy"), np.load(mg / f"weights{i}.npy")[:, None] * f)
         for i, f in enumerate(force)
@@ -91,7 +92,7 @@ def audit(folder, key, force):
         norm += np.square(x).sum()
 
     prev = None
-    for k, e, j, b in blocks(folder):
+    for k, e, j, b in blocks(source):
         nodes = np.column_stack((2 * b["corners"], 2 * b["corners"] + 1))
         q = u[nodes].reshape(-1, 24)
         f = np.zeros_like(q)

@@ -30,7 +30,7 @@ def atlas(folder, out):
         address[e] = (start + inv) * 64 + (y % 8) * 8 + x % 8
         start += len(tile)
     with np.load(folder / "roads.npz") as roads:
-        segments = roads["segments"].astype("f")
+        segments = roads["segments"]
         counts = roads["counts"]
     if len(counts) != nz or sum(counts) != len(segments):
         raise ValueError("Missing toolpaths")
@@ -139,7 +139,7 @@ def worst_pattern(folder, case):
     )
 
 
-def export(folder, case, dest, mode="nominal", pattern=None):
+def export(folder, case, dest, mode="nominal", pattern=None, *, geometry=None):
     folder = Path(folder)
     dest = Path(dest)
     if mode not in ("nominal", "reverse", "weak"):
@@ -178,7 +178,7 @@ def export(folder, case, dest, mode="nominal", pattern=None):
     ratios = np.empty(grid["bonds"])
     areas = np.empty_like(ratios)
     prev = None
-    for k, e, j, b in blocks(folder):
+    for k, e, j, b in blocks(geometry if geometry is not None else folder):
         vm, jump = tensors(b, j, U, C, B)
         if len(U) == 1:
             u = U[0][2 * j.start : 2 * j.stop] * coef[0]

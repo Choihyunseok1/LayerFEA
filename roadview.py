@@ -100,6 +100,7 @@ void main(){
  }
  if(h>=0.)h*=loadScale;
  if(paint==2){color=vec4(point.xy,float(layer+1),h);return;}
+ if(paint==4){color=vec4(point,float(layer+1));return;}
  vec3 base=vec3(.44,.51,.59);
  if(paint==0 && h>=0.){
    float r=h/max(cap,1.e-15);
@@ -139,10 +140,13 @@ class Scene:
         self.set_case(path)
         self.reset()
 
-    def set_case(self, path):
+    def set_case(self, path, *, computed=None, field=0):
         path = Path(path)
-        report = read(path)
-        geo = path.parent.parent
+        if computed is None:
+            report = read(path)
+            geo = path.parent.parent
+        else:
+            geo, report, fields = computed
         if self.geometry != geo:
             self.clear()
             g = self.g = read(geo / "surface.json")
@@ -150,7 +154,7 @@ class Scene:
             with np.load(geo / "surface.npz") as a:
                 self.address = a["address"]
                 table = a["table"]
-                seg = a["segments"]
+                seg = a["segments"].astype("f", copy=False)
                 counts = a["counts"]
             self.prefix = np.r_[0, counts.cumsum()]
             self.shape = np.array(g["shape"])
@@ -178,10 +182,10 @@ class Scene:
         ):
             raise ValueError("Path and scalar grid do not match")
         self.report = report
-        self.data = np.load(path.with_name("surface_fields.npy"), mmap_mode="r")
+        self.data = fields if computed is not None else np.load(path.with_name("surface_fields.npy"), mmap_mode="r")
         if self.data.shape != (5, len(self.address)):
             raise ValueError("Cell data count mismatch")
-        self.set_field(0)
+        self.set_field(field)
 
     def reset(self):
         self.az, self.el = 33.0, 34.0
@@ -225,7 +229,7 @@ class Scene:
         self.first = max(1, self.last - 25)
         self.el = 52.0
 
-    def inspect(self, x, y, width, height):
+    def inspect(self, x, y, width, height, *, contact=False):
         """Fetch the frontmost deposition and its unsmoothed value at a display pixel."""
         span, center = self.span, self.center
         r, u, _ = camera(self.az, self.el)
@@ -235,8 +239,11 @@ class Scene:
             self.center = center + self.span * (
                 (x - width * 0.5) * r + (height * 0.5 - y) * u
             )
-            self.render(fb, pick=True)
+            self.render(fb, pick=4 if contact else 2)
             hit = np.frombuffer(fb.read(components=4, dtype="f4"), dtype=np.float32)
+            if contact:
+                # A cleared framebuffer has alpha 1. Use a zero-alpha background for picks.
+                return (hit[:3].astype(float), int(hit[3])) if hit[3] >= 1 else None
             if hit[2] < 0.5:
                 return None
             value = float(hit[3])
@@ -251,7 +258,7 @@ class Scene:
         fb.use()
         self.ctx.viewport = (0, 0, *fb.size)
         self.ctx.enable_only(gl.DEPTH_TEST)
-        fb.clear(0.044, 0.075, 0.117, 1.0, depth=1.0)
+        fb.clear(0.044, 0.075, 0.117, 0.0 if pick else 1.0, depth=1.0)
         r, u, d = camera(self.az, self.el)
         w, h = fb.size
         self.ind.use(0)
@@ -272,7 +279,7 @@ class Scene:
             loadScale=self.multiplier,
             offsets=0,
             scalar=1,
-            paint=2 if pick else 3 if self.field >= 7 else int(self.field == 6),
+            paint=(4 if pick == 4 else 2) if pick else 3 if self.field >= 7 else int(self.field == 6),
         )
         for key, v in uniforms.items():
             self.program[key].value = v
@@ -303,6 +310,7 @@ class Scene:
         self.resources = []
 
     def close(self):
+        self.data = None
         self.clear()
         self.program.release()
 

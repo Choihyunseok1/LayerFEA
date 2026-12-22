@@ -24,6 +24,14 @@ def discretize(source, folder, plate=1, object_id=None, pitch=0.32, sub=8):
     )
     nx, ny = np.ceil(np.array([x1 - x0, y1 - y0]) / pitch - 1.0e-7).astype(int)
     dx, dy = (x1 - x0) / nx, (y1 - y0) / ny
+    return build_layers(folder, layers, meta, pitch, sub, (x0, y0), (nx, ny), (dx, dy, height))
+
+
+def build_layers(folder, layers, meta, pitch, sub, origin, shape, size, progress=None):
+    """Discretize a sliced part on its original bed grid, including archived roads."""
+    x0, y0 = origin
+    nx, ny = shape
+    dx, dy, height = size
     yy, xx = (np.indices((sub, sub)).reshape(2, -1) + 0.5) / sub
     wt = (
         np.column_stack(((1 - xx) * (1 - yy), xx * (1 - yy), xx * yy, (1 - xx) * yy))
@@ -40,6 +48,8 @@ def discretize(source, folder, plate=1, object_id=None, pitch=0.32, sub=8):
         folder / "roads.npz", segments=moves, counts=np.array([len(s) for _, _, _, s in layers])
     )
     for index, z, d, seg in layers:
+        if progress is not None:
+            progress(index, len(layers))
         codes, weld = raster(seg, x0, y0, nx * sub, ny * sub, dx / sub, dy / sub, sub, 1.0)
         active = np.flatnonzero(weld.any(1))
         if not len(active):

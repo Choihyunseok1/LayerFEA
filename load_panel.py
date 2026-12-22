@@ -104,13 +104,14 @@ class LoadPanel(Q.QWidget):
         self.threads = set()
         self.seq = 0
         self.face = None
+        self.anchor = None
         self.dragging = False
         self.final_pending = False
         self.active = False
         self.setObjectName("forcePanel")
         layout = Q.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.button = Q.QPushButton("모델에서 힘 이동")
+        self.button = Q.QPushButton("힘 설정")
         self.button.setObjectName("action")
         self.button.setCheckable(True)
         self.button.setEnabled(False)
@@ -184,7 +185,7 @@ class LoadPanel(Q.QWidget):
     def toggle(self, enabled):
         w = self.host
         self.options.setVisible(enabled)
-        self.button.setText("원래 하중으로 돌아가기" if enabled else "모델에서 힘 이동")
+        self.button.setText("원래 하중 복원" if enabled else "힘 설정")
         self.active = enabled
         self.dragging = False
         self.seq += 1
@@ -195,9 +196,7 @@ class LoadPanel(Q.QWidget):
         for obj in (w.cut, w.slider, w.jump, w.hotspots):
             obj.setEnabled(not enabled)
         w.tip.setText(
-            "표면 드래그로 하중 이동   ·   Shift + 드래그로 이동   ·   우클릭으로 지점 확인"
-            if enabled
-            else "드래그로 회전   ·   휠로 확대   ·   우클릭으로 지점 확인"
+            "클릭   하중 적용      /      드래그   회전      /      Shift + 드래그   힘 이동      /      우클릭   수치"
         )
         self.final_pending = True
         if not enabled:
@@ -216,20 +215,16 @@ class LoadPanel(Q.QWidget):
         )
         self.resetting = True
         self.axis.setCurrentIndex(0)
-        self.axis.setItemText(
-            0, "원래 방향  " + " ".join(f"{v:.2g}" for v in self.direction)
-        )
+        self.axis.setItemText(0, "기존 방향")
         self.mag.setValue(self.reference)
         self.dial.setValue(100)
         self.radius.setValue(max(w.raw["size"]) * 2)
         self.radius.setSingleStep(max(w.raw["size"]))
         self.resetting = False
-        self.position.setText(
-            "지금 크기를 바꾸면 원래 하중 전체에 비례 적용됩니다. 표면을 선택하면 새 하중 하나로 대체합니다."
-        )
+        self.position.setText("힘을 줄 표면을 클릭하세요.")
         if self.worker:
             return
-        self.hint.setText("계산 준비 중   ·   지금 표면을 선택할 수 있습니다.")
+        self.hint.setText("계산 준비 중")
         worker = self.worker = Solver(w.raw, w.base["material"], self)
         self.threads.add(worker)
         worker.ready.connect(self.ready)
@@ -261,9 +256,7 @@ class LoadPanel(Q.QWidget):
             return
         if self.face is None:
             if self.axis.currentIndex():
-                self.position.setText(
-                    "새 방향을 적용할 표면을 선택하세요. 선택 전까지 이전 결과를 표시합니다."
-                )
+                self.position.setText("힘을 줄 표면을 클릭하세요.")
             else:
                 self.scale_original()
             return
@@ -273,6 +266,8 @@ class LoadPanel(Q.QWidget):
         direction = (
             self.direction if i < 0 else np.eye(3)[i // 2] * (-1 if i % 2 else 1)
         )
+        if final:
+            self.position.setText("하중 적용 중  ·  이전 분포 표시")
         self.worker.submit(
             (
                 self.seq,
@@ -296,14 +291,13 @@ class LoadPanel(Q.QWidget):
             "patch_forces_N": loads.tolist(),
             "force_N": loads.sum(axis=0).tolist(),
         }
-        self.position.setText(
-            f"기존 하중 {scale:.4g}배 · 표면을 선택하면 새 위치에 단일 하중을 적용합니다."
-        )
-        w.info.setText(
-            "기존 위치의 하중 XYZ (N)\n"
-            + "\n".join("  ".join(f"{v:+.4g}" for v in f) for f in loads)
-        )
-        w.picktext.setText("모델을 우클릭하면 해당 지점의 응력과 안전율이 표시됩니다.")
+        self.position.setText(f"기존 하중   × {scale:.3g}")
+        from desktop_ui import force_text
+
+        text, details = force_text(loads)
+        w.info.setText(text)
+        w.info.setToolTip(details)
+        w.picktext.setText("우클릭으로 지점 확인")
         w.hotspots.clear()
         w.draw()
 
@@ -327,17 +321,23 @@ class LoadPanel(Q.QWidget):
         w.info.setText(
             "단일 하중  ·  " + "  ".join(f"{v:+.3g}" for v in summary["force_N"]) + " N"
         )
-        w.picktext.setText("모델을 우클릭하면 해당 지점의 응력과 안전율이 표시됩니다.")
-        xyz = "  ".join(f"{v:.2f}" for v in summary["location"])
-        label = "반력·잔차 확인" if final else "이동 중"
+        w.picktext.setText("우클릭으로 지점 확인")
+        label = "적용 완료" if final else "이동 중"
         self.position.setText(
-            f"{label}   ·   {summary['elapsed_ms']:.0f} ms   ·   {summary['area']:.3g} mm²\nXYZ   {xyz} mm"
+            f"{label}   ·   {summary['elapsed_ms']:.0f} ms   ·   {summary['area']:.3g} mm²"
+        )
+        self.position.setToolTip(
+            "XYZ    " + "   ".join(f"{v:.2f}" for v in summary["location"]) + " mm"
         )
         w.draw()
 
     def pick(self, event, final):
         w = self.host
         pos = event.position() * w.vtk.devicePixelRatioF()
+        return self.pick_at(pos.x(), pos.y(), final)
+
+    def pick_at(self, x, y, final):
+        w = self.host
         if getattr(self, "picked_model", None) is not w.model_actor:
             self.picked_model = w.model_actor
             self.picker = vtk.vtkCellPicker()
@@ -350,43 +350,61 @@ class LoadPanel(Q.QWidget):
             self.picker.AddLocator(locator)
         picker = self.picker
         h = w.vtk.GetRenderWindow().GetSize()[1]
-        if (
-            not picker.Pick(pos.x(), h - 1 - pos.y(), 0, w.ren)
-            or picker.GetCellId() < 0
-        ):
-            if final and self.face is not None:
+        if not picker.Pick(x, h - 1 - y, 0, w.ren) or picker.GetCellId() < 0:
+            if final and self.dragging and self.face is not None:
                 self.request()
+            elif final:
+                w.tip.setText("모델 표면을 클릭하세요.")
             return
-        face = picker.GetCellId()
-        if face >= len(w.raw["q"]):
+        cell = picker.GetCellId()
+        face = int(w.poly.GetCellData().GetArray("surface_face").GetTuple1(cell))
+        if face < 0:
+            w.tip.setText("잘라낸 단면입니다. 실제 외벽을 선택하세요.")
             return
+        if w.field.currentIndex() in (5, 6):
+            w.field.setCurrentIndex(3)
+        if not self.active:
+            if not self.button.isEnabled():
+                w.tip.setText("이전 모델 정리 중입니다.")
+                return
+            moving = self.dragging
+            self.button.setChecked(True)
+            self.dragging = moving
+        w.tip.setText(
+            "클릭   하중 적용      /      드래그   회전      /      Shift + 드래그   힘 이동      /      우클릭   수치"
+        )
         if face != self.face or final:
             self.face = face
             self.request(final=final)
 
     def eventFilter(self, obj, e):
-        if not self.active or not self.host.model_actor:
+        if not self.host.model_actor:
             return False
         t = e.type()
-        if (
-            t == C.QEvent.MouseButtonPress
-            and e.button() == C.Qt.LeftButton
-            and not e.modifiers() & C.Qt.ShiftModifier
-        ):
-            self.dragging = True
-            self.pick(e, False)
-            return True
-        if self.dragging and t == C.QEvent.MouseMove:
-            self.pick(e, False)
-            return True
-        if (
-            self.dragging
-            and t == C.QEvent.MouseButtonRelease
-            and e.button() == C.Qt.LeftButton
-        ):
-            self.dragging = False
-            self.pick(e, True)
-            return True
+        if t == C.QEvent.MouseButtonPress and e.button() == C.Qt.LeftButton:
+            self.dragging = bool(e.modifiers() & C.Qt.ShiftModifier)
+            self.anchor = e.position()
+            if self.dragging:
+                self.pick(e, False)
+                return True
+        elif t == C.QEvent.MouseMove:
+            if self.dragging:
+                self.pick(e, False)
+                return True
+            if (
+                self.anchor is not None
+                and (self.anchor - e.position()).manhattanLength() > 4
+            ):
+                self.anchor = None
+        elif t == C.QEvent.MouseButtonRelease and e.button() == C.Qt.LeftButton:
+            anchor, self.anchor = self.anchor, None
+            if self.dragging:
+                self.pick(e, True)
+                self.dragging = False
+                return True
+            if anchor is not None and (anchor - e.position()).manhattanLength() <= 4:
+                self.pick(e, True)
+        # Balance ordinary press/release events in VTK's camera interactor.
         return False
 
     def shutdown(self):

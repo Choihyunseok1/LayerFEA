@@ -50,6 +50,11 @@ class PanelDecimal(QtWidgets.QDoubleSpinBox):
     def wheelEvent(self, event):
         event.ignore()
 
+    def textFromValue(self, value):
+        text = super().textFromValue(value)
+        point = self.locale().decimalPoint()
+        return text.rstrip("0").rstrip(point) if point in text else text
+
 
 class PanelSlider(QtWidgets.QSlider):
     def wheelEvent(self, event):
@@ -262,3 +267,23 @@ class HeatScale(QtWidgets.QWidget):
                 )
         finally:
             painter.end()
+
+
+def force_text(loads):
+    """Ignore zero placeholders, never cancel opposite forces into a false zero."""
+    import numpy as np
+
+    vectors = np.asarray(loads, dtype=float).reshape(-1, 3)
+    active = vectors[np.any(vectors != 0, axis=1)]
+
+    def line(v):
+        return "   ".join(f"{a} {f:+.3g}" for a, f in zip("XYZ", v) if f != 0) + " N"
+
+    if not len(active):
+        return "0 N", ""
+    if len(active) == 1:
+        return line(active[0]), ""
+    return (
+        f"{len(active)}곳  ·  힘 크기 합 {np.linalg.norm(active, axis=1).sum():.3g} N",
+        "\n".join(map(line, active)),
+    )

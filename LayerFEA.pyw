@@ -115,6 +115,12 @@ def surface(m, k, cut, scale):
     ids = numpy_to_vtk(np.ascontiguousarray(owners, dtype=np.int64), deep=True)
     ids.SetName("element")
     poly.GetCellData().AddArray(ids)
+    face_ids = np.full(len(quads), -1, dtype=np.int64)
+    indices = np.flatnonzero(active)
+    face_ids[: len(indices)] = indices
+    faces = numpy_to_vtk(face_ids, deep=True)
+    faces.SetName("surface_face")
+    poly.GetCellData().AddArray(faces)
     return poly
 
 
@@ -129,6 +135,7 @@ class Window(Q.QMainWindow):
     def __init__(self):
         super().__init__()
         self.m = self.report = self.job = None
+        self.road_windows = set()
         self.resize(1380, 890)
         self.setWindowTitle("LayerFEA    ·    적층 출력물 해석")
         host = Q.QWidget()
@@ -214,7 +221,7 @@ class Window(Q.QMainWindow):
         self.mode = combo(["사용 하중", "반대 방향", "가장 약한 방향 · 같은 힘"])
         self.mode.setEnabled(False)
         self.mode.currentIndexChanged.connect(self.change_case)
-        section("하중 조건")
+        section("표면 클릭   ·   하중 적용")
         bar.addWidget(self.mode)
         bar.addWidget(self.loader)
         section("표시할 값")
@@ -226,8 +233,8 @@ class Window(Q.QMainWindow):
         self.scale_note = Q.QLabel()
         self.scale_note.setWordWrap(True)
         self.scale_note.setObjectName("subtle")
-        bar.addWidget(self.scale_note)
-        section("선택 지점")
+        self.scale_note.hide()
+
         self.picktext = Q.QLabel("모델을 우클릭해 수치를 확인하세요.")
         self.picktext.setWordWrap(True)
         self.picktext.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
@@ -236,7 +243,21 @@ class Window(Q.QMainWindow):
         self.info = Q.QLabel("")
         self.info.setWordWrap(True)
         self.info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
-        section("단면과 변형")
+        more = Q.QPushButton("＋  단면 · 변형 · 상세")
+        more.setCheckable(True)
+        bar.addWidget(more)
+        details = Q.QWidget()
+        details.hide()
+        bar.addWidget(details)
+        more.toggled.connect(details.setVisible)
+        more.toggled.connect(
+            lambda on: more.setText(("−" if on else "＋") + "  단면 · 변형 · 상세")
+        )
+        main_bar = bar
+        bar = Q.QVBoxLayout(details)
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.scale_note.show()
+        bar.addWidget(self.scale_note)
         options = Q.QFormLayout()
         bar.addLayout(options)
         self.cut = PanelSpin()
@@ -266,13 +287,8 @@ class Window(Q.QMainWindow):
         self.autoscale.toggled.connect(self.draw)
         bar.addWidget(self.autoscale)
         self.focus.toggled.connect(self.draw)
-        section("하중과 접합 상세")
         bar.addWidget(self.info)
-        text = Q.QLabel(
-            "층간 지수는 요소에 닿는 접합점의 최대값입니다. 1 이상은 입력한 강도 기준 초과입니다."
-        )
-        text.setWordWrap(True)
-        bar.addWidget(text)
+        bar = main_bar
         panel = Q.QGroupBox("새 해석  /  베드 좌표 mm")
         settings.addWidget(panel)
         layout = Q.QFormLayout(panel)
@@ -412,7 +428,7 @@ class Window(Q.QMainWindow):
         self.ramp.hide()
         stage.addWidget(self.ramp)
         self.tip = Q.QLabel(
-            "드래그로 회전     ·     휠로 확대     ·     우클릭으로 지점 값 확인"
+            "클릭   하중 적용      /      드래그   회전      /      Shift + 드래그   힘 이동      /      우클릭   수치"
         )
         self.tip.setObjectName("subtle")
         self.tip.hide()
@@ -549,7 +565,7 @@ class Window(Q.QMainWindow):
             info.append(f"모멘트   {np.linalg.norm(rep['couple_Nmm']):.2f} N·mm")
         info.append(f"접합 폭 가정   {base.get('neck', 1) * 100:g}%  ·  선형 해석")
         self.info.setText("\n".join(info))
-        self.picktext.setText("3D 모델의 관심 부위를 우클릭하세요.")
+        self.picktext.setText("우클릭으로 지점 확인")
         self.spots = []
         self.hotspots.clear()
         if len(m["ratio"]):
@@ -626,8 +642,11 @@ class Window(Q.QMainWindow):
             if (path.parent / "surface_fields.npy").exists():
                 from fineviewer import Window as RoadWindow
 
-                self.roads = RoadWindow(path)
-                self.roads.show()
+                viewer = RoadWindow(path)
+                self.road_windows.add(viewer)
+                viewer.setAttribute(C.Qt.WA_DeleteOnClose)
+                viewer.destroyed.connect(lambda: self.road_windows.discard(viewer))
+                viewer.show()
                 self.status.setText("정밀 해석 결과를 별도 3D 창에서 열었습니다.")
                 return
             files = sorted(path.parent.parent.glob("*/result.json"))
