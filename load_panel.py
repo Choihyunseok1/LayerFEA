@@ -138,6 +138,9 @@ class LoadPanel(Q.QWidget):
         fields.addRow("힘 크기", self.mag)
         fields.addRow("접촉 반경", self.radius)
         inner.addLayout(fields)
+        self.precision = Q.QCheckBox("정밀 모드 · 반력 검증")
+        self.precision.toggled.connect(self.request)
+        inner.addWidget(self.precision)
         self.dial = PanelSlider(C.Qt.Horizontal)
         self.dial.setRange(1, 300)
         self.dial.setTracking(True)
@@ -261,6 +264,7 @@ class LoadPanel(Q.QWidget):
                 self.scale_original()
             return
         self.seq += 1
+        final = final and self.precision.isChecked()
         self.final_pending = final
         i = self.axis.currentIndex() - 1
         direction = (
@@ -307,7 +311,7 @@ class LoadPanel(Q.QWidget):
             not self.active
             or self.face is None
             or self.sender() is not self.worker
-            or (seq != self.seq and (self.final_pending or final or error))
+            or seq != self.seq
         ):
             return
         if error:
@@ -322,7 +326,7 @@ class LoadPanel(Q.QWidget):
             "단일 하중  ·  " + "  ".join(f"{v:+.3g}" for v in summary["force_N"]) + " N"
         )
         w.picktext.setText("우클릭으로 지점 확인")
-        label = "적용 완료" if final else "이동 중"
+        label = "반력 검증 완료" if final else "실시간 근사"
         self.position.setText(
             f"{label}   ·   {summary['elapsed_ms']:.0f} ms   ·   {summary['area']:.3g} mm²"
         )

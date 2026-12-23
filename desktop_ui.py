@@ -174,7 +174,7 @@ class ResultStrip(QtWidgets.QWidget):
         self.buttons[i].setChecked(True)
         self.selected.emit(self.fields[i])
 
-    def refresh(self, field, vm, limit, bond, motion, has_bond=True):
+    def refresh(self, field, vm, limit, bond, motion, has_bond=True, *, provisional=False):
         from safety import display_factor, margins
 
         sf = margins(vm, limit, bond)
@@ -191,6 +191,9 @@ class ResultStrip(QtWidgets.QWidget):
             f"재료 기준 {limit:g} MPa · 재료와 층간 안전율 중 낮은 쪽 · 선형 정적 해석"
         )
         color, bg = ("#ffac94", "#40272c") if fail else ("#8af4d7", "#103637")
+        if provisional:
+            color, bg = "#c0d9f9", "#203650"
+            self.summary.setText(f"통합 최소 안전율 추정  {display_factor(low)}")
         style = f"background:{bg};color:{color};font:bold 11pt 'Malgun Gothic';padding:7px 12px;border-radius:6px"
         if self.summary.styleSheet() != style:
             self.summary.setStyleSheet(style)
@@ -207,7 +210,7 @@ class ResultStrip(QtWidgets.QWidget):
             label.setText(value)
             label.setToolTip(value)
             button.setAccessibleDescription(value)
-            warn = i in (1, 2) and (vm > limit if i == 1 else bond > 1)
+            warn = not provisional and i in (1, 2) and (vm > limit if i == 1 else bond > 1)
             tint = "#ff987e" if warn else "#f3faff"
             style = f"color:{tint};font:bold {13 if len(value) > 9 else 15}pt 'Segoe UI';background:transparent"
             if label.styleSheet() != style:

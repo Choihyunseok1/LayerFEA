@@ -491,6 +491,7 @@ class Window(W.QWidget):
             "하중 적용 완료" if not report["rebuilt"] else "완료  ·  저장 경로로 재계산"
         )
         self.sync()
+        return True
 
     def failed(self, serial, text):
         if serial != self.serial:
@@ -558,7 +559,10 @@ class Window(W.QWidget):
         vm, motion, index = np.array(h["maxima"][:3]) * scale
         limit = g["material"]["bulk"]
         self.strip.show()
-        self.strip.refresh(s.field, vm, limit, index, motion, g.get("bonds", 1) > 0)
+        self.strip.refresh(
+            s.field, vm, limit, index, motion, g.get("bonds", 1) > 0,
+            provisional=h.get("approximate", False),
+        )
         label, hint = force_text(np.array(h["loads_N"]) * scale)
         if self.busy:
             label, hint = force_text([self.mark[2] * self.mult.value()])
@@ -572,6 +576,9 @@ class Window(W.QWidget):
             self.extra.setText(
                 f"선형 정적 하중 {scale:g}배   ·   층간 지수 면적 가중 99백분위 {scale * h['interface_area_p99']:.4g}"
             )
+        self.sync_display(s, scale)
+
+    def sync_display(self, s, scale):
         tint = s.field != 6
         self.ramp.setVisible(tint)
         self.hot.setEnabled(tint)
@@ -650,6 +657,7 @@ if __name__ == "__main__":
     app = create_app()
     if len(sys.argv) < 2:
         sys.exit("Specify a result folder or result.json")
-    win = Window(sys.argv[1])
+    from realtime_viewer import Window as LiveWindow
+    win = LiveWindow(sys.argv[1])
     win.show()
     sys.exit(app.exec())

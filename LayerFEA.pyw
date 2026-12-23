@@ -1,4 +1,4 @@
-"""Desktop tool and 3D result viewer. Double-click or pass a result.json path."""
+"""Desktop tool and 3D result viewer. Accept Bambu slices and saved analysis results."""
 
 import json
 import os
@@ -12,6 +12,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "4")
 import numpy as np
 import vtk
 from PySide6 import QtCore as C
+from PySide6 import QtGui as G
 from PySide6 import QtWidgets as Q
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
@@ -26,6 +27,7 @@ from desktop_ui import (
     create_app,
 )
 from load_panel import LoadPanel
+from slice_input import SLICE_SUFFIXES, inspect_slice
 from safety import bond_demand, display_factor, factor
 
 HERE = Path(__file__).resolve().parent
@@ -225,7 +227,7 @@ class Window(Q.QMainWindow):
         bar.addWidget(self.mode)
         bar.addWidget(self.loader)
         section("표시할 값")
-        self.field = combo(FIELDS, 3)
+        self.field = combo(FIELDS, 9)
         self.field.setSizeAdjustPolicy(
             Q.QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
@@ -297,18 +299,25 @@ class Window(Q.QMainWindow):
         file = Q.QPushButton("슬라이스 선택")
         file.clicked.connect(self.pick)
         self.file = Q.QLineEdit()
+        self.file.setReadOnly(True)
         layout.addRow(file, self.file)
-        self.plate = PanelSpin()
-        self.plate.setRange(1, 999)
+        self.plate = combo(["1"])
+        self.plate.activated.connect(self.select_plate)
         layout.addRow("플레이트", self.plate)
-        self.obj = Q.QLineEdit()
-        self.obj.setPlaceholderText("한 부품이면 비움")
-        layout.addRow("OBJECT_ID", self.obj)
-        self.precise = Q.QCheckBox("전체 정밀 해석  ·  CUDA / 압출선 3D")
-        self.precise.setToolTip(
+        self.obj = combo([])
+        self.obj.setSizeAdjustPolicy(Q.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.obj.currentIndexChanged.connect(self.select_object)
+        layout.addRow("부품", self.obj)
+        self.slice = None
+        self.method = combo(["실시간 근사 · 취약부 전체", "정밀 해석 · 반력 검증", "기존 해석 · 구간 지정"])
+        layout.addRow("해석 모드", self.method)
+        self.quick_note = Q.QLabel("기본은 베드면 고정 · 윗면 최대 6곳 × 6방향\n입력한 힘의 크기로 위치별 최소 안전율을 표시합니다.")
+        self.quick_note.setObjectName("subtle")
+        self.quick_note.setWordWrap(True)
+        layout.addRow(self.quick_note)
+        self.method.setToolTip(
             "출력물의 모든 층을 유지합니다. CUDA 12와 requirements-gpu.txt가 필요합니다."
         )
-        layout.addRow(self.precise)
         self.fine_hint = Q.QLabel(
             "고정 범위 안의 모든 절점을 고정합니다. 비우면 베드면을 고정합니다. 하중은 Z± 노출면을 선택하세요. 힘의 방향은 자유입니다."
         )
@@ -370,11 +379,12 @@ class Window(Q.QMainWindow):
         )
         warning.setWordWrap(True)
         layout.addRow(warning)
-        self.precise.toggled.connect(self.large_mode)
+        self.method.currentIndexChanged.connect(self.large_mode)
+        self.large_mode(0)
         self.run = Q.QPushButton("해석 실행")
         self.run.setObjectName("run")
         self.run.clicked.connect(self.solve)
-        settings.addWidget(self.run)
+        settings.insertWidget(0, self.run)
         bar.addStretch()
         panel = Q.QWidget()
         panel.setStyleSheet("QWidget#stage {background:#0b1623}")
@@ -410,19 +420,41 @@ class Window(Q.QMainWindow):
         welcome.addWidget(sub)
         welcome.addSpacing(18)
         for text, fn in (
+            ("샘플 슬라이스 열기", self.open_samples),
             ("예제로 힘 이동 체험", self.example),
             ("결과 열기", self.open_result),
             ("G-code · 3MF 새 해석", self.new_case),
         ):
             action = Q.QPushButton(text)
             action.setFixedSize(276, 42)
-            if fn == self.example:
+            if fn == self.open_samples:
                 action.setObjectName("primary")
             action.clicked.connect(fn)
             welcome.addWidget(action, 0, C.Qt.AlignHCenter)
         welcome.addStretch()
         self.stage.addWidget(start)
         self.stage.addWidget(self.vtk)
+        self.preview = Q.QWidget()
+        center = Q.QVBoxLayout(self.preview)
+        center.addStretch()
+        self.thumbnail = Q.QLabel()
+        self.slice_title = Q.QLabel()
+        self.slice_title.setObjectName("header")
+        self.slice_info = Q.QLabel()
+        self.slice_info.setObjectName("subtle")
+        for label in (self.thumbnail, self.slice_title, self.slice_info):
+            label.setTextFormat(C.Qt.PlainText)
+            label.setAlignment(C.Qt.AlignCenter)
+            label.setWordWrap(True)
+            center.addWidget(label)
+        self.slice_action = Q.QPushButton("해석 실행")
+        self.slice_action.setObjectName("primary")
+        self.slice_action.setFixedSize(260, 42)
+        self.slice_action.clicked.connect(self.start_slice)
+        center.addSpacing(18)
+        center.addWidget(self.slice_action, 0, C.Qt.AlignHCenter)
+        center.addStretch()
+        self.stage.addWidget(self.preview)
         stage.addWidget(self.stage, 1)
         self.ramp = HeatScale()
         self.ramp.hide()
@@ -493,12 +525,94 @@ class Window(Q.QMainWindow):
         self.tabs.setCurrentIndex(1)
         self.pick()
 
-    def pick(self):
+    def open_samples(self):
         src = Q.QFileDialog.getOpenFileName(
-            self, "Bambu Studio", "", "Sliced (*.gcode.3mf *.gcode)"
+            self, "샘플 슬라이스", str(HERE / "samples"), "Bambu Studio (*.gcode.3mf)"
         )[0]
         if src:
-            self.file.setText(src)
+            self.open_slice(Path(src))
+
+    def pick(self):
+        src = Q.QFileDialog.getOpenFileName(
+            self, "Bambu Studio", "", "Bambu Studio (*.3mf *.gcode)"
+        )[0]
+        if src:
+            self.open_slice(Path(src))
+
+    def select_plate(self, *_):
+        if self.slice:
+            self.open_slice(self.slice.path, int(self.plate.currentText()))
+
+    def select_object(self, *_):
+        if not self.slice:
+            return
+        ready = self.obj.currentData() is not None
+        self.run.setEnabled(ready)
+        self.slice_action.setEnabled(ready)
+        self.status.setText("하중을 설정하고 해석을 실행하세요." if ready else "해석할 부품을 선택하세요.")
+        self.slice_title.setText(self.obj.currentText() if ready and self.slice.objects else self.slice.path.name)
+        self.slice_action.setText("해석 실행" if ready else "부품 선택 필요")
+
+    def start_slice(self):
+        if self.slice is not None:
+            self.solve()
+        elif self.linked_slice:
+            self.open_slice(self.linked_slice)
+        else:
+            self.pick()
+
+    def open_slice(self, path, plate=None):
+        from zipfile import BadZipFile
+
+        if self.job and self.job.state() != C.QProcess.NotRunning:
+            self.status.setText("현재 해석이 끝난 후 파일을 여세요.")
+            return
+        path = Path(path).resolve()
+        self.slice = self.linked_slice = None
+        self.file.setText(str(path))
+        self.file.setToolTip(str(path))
+        self.setWindowTitle(f"LayerFEA   /   {path.name}")
+        self.tabs.setCurrentIndex(1)
+        self.stage.setCurrentWidget(self.preview)
+        self.strip.hide()
+        self.tip.hide()
+        self.ramp.hide()
+        self.obj.clear()
+        self.run.setEnabled(False)
+        self.slice_action.setEnabled(True)
+        self.thumbnail.setPixmap(Q.QApplication.windowIcon().pixmap(96, 96))
+        try:
+            data = inspect_slice(path, plate)
+        except (OSError, BadZipFile, ValueError, RuntimeError, EOFError) as exc:
+            self.slice_title.setText(path.name)
+            self.slice_info.setText(str(exc))
+            self.status.setText("슬라이스 파일을 확인하세요.")
+            sibling = path.with_suffix(".gcode.3mf")
+            if path.suffix.lower() == ".3mf" and not path.name.lower().endswith(".gcode.3mf") and sibling.is_file():
+                self.linked_slice = sibling
+            self.slice_action.setText("같은 이름의 슬라이스 열기" if self.linked_slice else "슬라이스 선택")
+            self.slice_action.setToolTip(str(self.linked_slice or ""))
+            if plate is None:
+                self.plate.clear()
+            return
+        self.slice = data
+        self.slice_action.setToolTip("")
+        self.plate.clear()
+        self.plate.addItems([str(i) for i in data.plates])
+        self.plate.setCurrentText(str(data.plate))
+        self.plate.setEnabled(len(data.plates) > 1)
+        if len(data.objects) > 1:
+            self.obj.addItem("부품 선택", None)
+        for key, name in data.objects.items():
+            self.obj.addItem(f"{name}   ·   {key}" if len(data.objects) > 1 else name, key)
+        if not data.objects:
+            self.obj.addItem("전체 모델", "")
+        self.obj.setEnabled(len(data.objects) > 1)
+        image = G.QPixmap()
+        if data.preview and image.loadFromData(data.preview, "PNG"):
+            self.thumbnail.setPixmap(image.scaled(360, 360, C.Qt.KeepAspectRatio, C.Qt.SmoothTransformation))
+        self.slice_info.setText(data.info)
+        self.select_object()
 
     def open_result(self):
         path = Q.QFileDialog.getOpenFileName(
@@ -640,14 +754,14 @@ class Window(Q.QMainWindow):
                     iter(sorted(path.glob("*/result.json"))), path / "result.json"
                 )
             if (path.parent / "surface_fields.npy").exists():
-                from fineviewer import Window as RoadWindow
+                from realtime_viewer import Window as RoadWindow
 
                 viewer = RoadWindow(path)
                 self.road_windows.add(viewer)
                 viewer.setAttribute(C.Qt.WA_DeleteOnClose)
                 viewer.destroyed.connect(lambda: self.road_windows.discard(viewer))
                 viewer.show()
-                self.status.setText("정밀 해석 결과를 별도 3D 창에서 열었습니다.")
+                self.status.setText("해석 결과를 별도 3D 창에서 열었습니다.")
                 return
             files = sorted(path.parent.parent.glob("*/result.json"))
             self.catalog.clear()
@@ -692,8 +806,11 @@ class Window(Q.QMainWindow):
                 " ".join(map(str, forces[np.linalg.norm(forces, axis=1).argmax()]))
             )
             self.file.clear()
-            self.plate.setValue(int(report["source"]["plate"]))
-            self.obj.setText(str(report["source"].get("object_id") or ""))
+            self.slice = None
+            self.plate.clear()
+            self.plate.addItem(str(report["source"]["plate"]))
+            self.obj.clear()
+            self.obj.addItem(str(report["source"].get("object_id") or ""))
             for key, field in self.props.items():
                 item = report["material"].get(key, report.get(key))
                 if item is not None:
@@ -712,8 +829,12 @@ class Window(Q.QMainWindow):
         except Exception as exc:
             Q.QMessageBox.warning(self, "결과 읽기", str(exc))
 
-    def large_mode(self, enabled):
-        self.fine_hint.setVisible(enabled)
+    def large_mode(self, index):
+        quick, precise = index == 0, index == 1
+        self.fine_hint.setVisible(precise)
+        self.quick_note.setVisible(quick)
+        for field in (self.load, self.patch, self.opposite):
+            field.setEnabled(not quick)
         for field in (
             self.fix,
             self.bounds,
@@ -723,17 +844,18 @@ class Window(Q.QMainWindow):
             self.probe_side,
             self.props["neck"],
         ):
-            field.setEnabled(not enabled)
-        if enabled:
-            self.old_pitch = (self.props["pitch"].text(), self.props["sub"].text())
-            self.props["pitch"].setText("0.32")
-            self.props["sub"].setText("8")
+            field.setEnabled(index == 2)
+        if not hasattr(self, "resolution"):
+            self.resolution = [("0.8", "6"), ("0.32", "8"), ("1", "10")]
         else:
-            self.props["pitch"].setText(self.old_pitch[0])
-            self.props["sub"].setText(self.old_pitch[1])
+            self.resolution[self.previous_method] = (self.props["pitch"].text(), self.props["sub"].text())
+        self.previous_method = index
+        for key, value in zip(("pitch", "sub"), self.resolution[index]):
+            self.props[key].setText(value)
 
     def full_arguments(self):
-        side = self.load.currentText()
+        quick = self.method.currentIndex() == 0
+        side = "Z+" if quick else self.load.currentText()
         if side not in ("Z-", "Z+"):
             raise ValueError(
                 "정밀 해석의 하중면은 Z- 또는 Z+를 선택하세요. 힘은 XYZ 방향으로 줄 수 있습니다."
@@ -751,9 +873,9 @@ class Window(Q.QMainWindow):
             else [-1e6, -1e6, 0, 1e6, 1e6, 0]
         )
         forces = [numbers(self.force, 3)]
-        patch = numbers(self.patch, 6) if self.patch.text().strip() else None
+        patch = numbers(self.patch, 6) if not quick and self.patch.text().strip() else None
         loads = [dict(side=side, box=patch)]
-        if self.opposite.text().strip():
+        if not quick and self.opposite.text().strip():
             if not patch:
                 raise ValueError(
                     "비틀림은 하중 범위와 반대 하중 범위를 모두 입력하세요."
@@ -782,7 +904,7 @@ class Window(Q.QMainWindow):
             self.file.text(),
             self.settings.fileName(),
             "--plate",
-            str(self.plate.value()),
+            self.plate.currentText(),
             "--pitch",
             str(float(self.props["pitch"].text())),
             "--sub",
@@ -790,14 +912,16 @@ class Window(Q.QMainWindow):
             "-o",
             str(self.out),
         ]
-        if self.obj.text().strip():
-            args += ["--object-id", self.obj.text().strip()]
+        if quick:
+            args[:2] = [str(HERE / "quick_slice.py")]
+        if self.obj.currentData():
+            args += ["--object-id", self.obj.currentData()]
         return args
 
     def solve(self):
         if not Path(self.file.text()).is_file():
             self.pick()
-        if not Path(self.file.text()).is_file():
+        if not self.slice or self.obj.currentData() is None or not Path(self.file.text()).is_file():
             return
         root = Q.QFileDialog.getExistingDirectory(self, "새 결과 폴더를 만들 위치")
         if not root:
@@ -808,7 +932,7 @@ class Window(Q.QMainWindow):
             "solve",
             self.file.text(),
             "--plate",
-            str(self.plate.value()),
+            self.plate.currentText(),
             "--fix",
             *self.fix.text().split(),
             "--load",
@@ -826,18 +950,19 @@ class Window(Q.QMainWindow):
             ("root", self.rootbox),
             ("travel", self.travel),
             ("probe", self.probe),
-            ("object-id", self.obj),
             ("bounds", self.bounds),
             ("patch", self.patch),
             *self.props.items(),
         ]:
             if w.text().strip():
                 args += ["--" + k, *w.text().split()]
-        if self.precise.isChecked():
+        if self.obj.currentData():
+            args += ["--object-id", self.obj.currentData()]
+        if self.method.currentIndex() != 2:
             try:
                 args = self.full_arguments()
             except (ValueError, OSError) as exc:
-                Q.QMessageBox.warning(self, "정밀 해석", str(exc))
+                Q.QMessageBox.warning(self, "해석 조건", str(exc))
                 return
         self.launch(args)
 
@@ -848,18 +973,27 @@ class Window(Q.QMainWindow):
         self.job.finished.connect(self.done)
         self.job.errorOccurred.connect(self.problem)
         self.run.setEnabled(False)
+        self.slice_action.setEnabled(False)
+        self.plate.setEnabled(False)
+        self.obj.setEnabled(False)
         self.status.setText("해석 중입니다. 완료 시 결과가 열립니다.")
         interpreter = Path(sys.executable)
         if os.name == "nt" and interpreter.with_name("pythonw.exe").exists():
             interpreter = interpreter.with_name("pythonw.exe")
         self.job.start(str(interpreter), args)
 
-    def problem(self, *_):
+    def unlock(self):
         self.run.setEnabled(True)
+        self.slice_action.setEnabled(True)
+        self.plate.setEnabled(self.plate.count() > 1)
+        self.obj.setEnabled(self.obj.count() > 1)
+
+    def problem(self, *_):
+        self.unlock()
         self.status.setText(self.job.errorString())
 
     def done(self, code, *_):
-        self.run.setEnabled(True)
+        self.unlock()
         if code:
             ev = self.out / "event.json"
             msg = json.loads(ev.read_text(encoding="utf8")) if ev.is_file() else {}
@@ -1135,9 +1269,11 @@ class Window(Q.QMainWindow):
         super().closeEvent(event)
 
 
-if __name__ == "__main__":
-    app = create_app()
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+def open_path(path=None):
+    if path and path.suffix.lower() in SLICE_SUFFIXES and not path.is_dir():
+        window = Window()
+        window.open_slice(path)
+        return window
     if path and (
         (path.is_file() and (path.parent / "surface_fields.npy").exists())
         or (
@@ -1145,12 +1281,18 @@ if __name__ == "__main__":
             and ((path / "surface.json").exists() or any(path.glob("*/surface.json")))
         )
     ):
-        from fineviewer import Window as RoadWindow
+        from realtime_viewer import Window as RoadWindow
 
         window = RoadWindow(path)
     else:
         window = Window()
         if path:
             window.read(path)
+    return window
+
+
+if __name__ == "__main__":
+    app = create_app()
+    window = open_path(Path(sys.argv[1]) if len(sys.argv) > 1 else None)
     window.show()
     sys.exit(app.exec())
